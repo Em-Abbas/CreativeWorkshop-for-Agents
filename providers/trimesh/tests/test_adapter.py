@@ -597,5 +597,223 @@ class TrimeshTests(unittest.TestCase):
         self.assertFalse(self.combine(box, box, operation="cut", move="5,0,0")["props"]["models_touch"])
 
 
+class SlicesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def saved(self, mesh, name="model.stl"):
+        path = os.path.join(self.tmp, name)
+        mesh.export(path)
+        return path
+
+    def slices(self, path, **settings):
+        """The report, and for each layer its outlines as lists of points."""
+        import re
+        import xml.etree.ElementTree as ET
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "3d.format.slices@1", "inputs": {"mesh": {"path": path}}, "settings": settings,
+            "output_dir": tempfile.mkdtemp(dir=self.tmp)}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8").stdout)
+        if "error" in reply:
+            return reply["error"]["message"], None, None
+        made, name = reply["result"]["outputs"]["vector"], "{http://www.w3.org/2000/svg}"
+        self.svg = made["path"]
+        cut, engrave = ET.parse(made["path"]).getroot().findall(name + "g")
+        layers = {path.get("id"): [np.array([[float(n) for n in point.split()] for point in part.split("L")])
+                                   for part in re.findall("M([^MZ]+)Z", path.get("d"))] for path in cut}
+        return made["props"], layers, [mark.get("id") for mark in engrave]
+
+    @staticmethod
+    def area(loop):
+        x, y = loop.T
+        return abs(x @ np.roll(y, -1) - y @ np.roll(x, -1)) / 2
+
+    def test_a_box_becomes_equal_layers_without_spare_points(self):
+        props, layers, numbers = self.slices(self.saved(trimesh.creation.box((40, 30, 12))), thickness=3)
+        self.assertEqual((props["layers"], props["outlines"], props["model_height"]), (4, 4, 12))
+        self.assertEqual(numbers, [f"number-{n}" for n in range(1, 5)])
+        for (loop,) in layers.values():
+            self.assertEqual(len(loop), 4)
+            np.testing.assert_allclose(np.ptp(loop, axis=0), (40, 30), atol=0.01)
+
+    def test_layers_stack_up_to_the_volume_and_keep_holes(self):
+        tube = trimesh.creation.annulus(8, 20, 30, sections=96)
+        props, layers, _ = self.slices(self.saved(tube), thickness=2)
+        self.assertEqual((props["layers"], props["outlines"]), (15, 30))
+        volume = sum(max(areas) - min(areas) for areas in ([self.area(loop) for loop in loops] for loops in layers.values())) * 2
+        self.assertAlmostEqual(volume / tube.volume, 1, delta=0.01)
+        ball = trimesh.creation.icosphere(subdivisions=4, radius=25)
+        _, layers, _ = self.slices(self.saved(ball), thickness=1)
+        volume = sum(self.area(loop) for loops in layers.values() for loop in loops)
+        self.assertAlmostEqual(volume / ball.volume, 1, delta=0.01)
+
+    def test_nothing_is_mirrored(self):
+        """An L seen from above has its foot at the lower right, whichever way is up."""
+        letter = trimesh.util.concatenate([trimesh.creation.box((10, 40, 6)), trimesh.creation.box((20, 10, 6))])
+        letter.apply_translation((0, 0, 3))
+        corners = [[0, 0], [30, 0], [30, 10], [10, 10], [10, 40], [0, 40]]
+        triangles = [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]]
+        points = [[x, y, z] for z in (0, 6) for x, y in corners]
+        faces = [t[::-1] for t in triangles] + [[n + 6 for n in t] for t in triangles]
+        for n in range(6):
+            m = (n + 1) % 6
+            faces += [[n, m, m + 6], [n, m + 6, n + 6]]
+        flat = trimesh.Trimesh(points, faces)
+        self.assertTrue(flat.is_volume)
+        standing = flat.copy()              # the same letter in a format where y is up
+        standing.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, (1, 0, 0)))
+        for path in (self.saved(flat, "flat.stl"), self.saved(standing, "standing.glb")):
+            _, layers, _ = self.slices(path, thickness=6)
+            (loop,), = layers.values()
+            loop = loop - loop.min(axis=0)
+            self.assertEqual(len(loop), 6)
+            # The sheet's y points down, so the foot is at the largest y and reaches right.
+            self.assertAlmostEqual(loop[loop[:, 1] > 39.9][:, 0].max(), 30, delta=0.01)
+            self.assertAlmostEqual(loop[loop[:, 1] < 0.1][:, 0].max(), 10, delta=0.01)
+
+    def test_height_sets_the_size_and_rows_fit_the_sheet(self):
+        path = self.saved(trimesh.creation.cylinder(5, 10, sections=48))
+        props, layers, _ = self.slices(path, height=50, thickness=5, sheet_width=120, gap=4)
+        self.assertEqual((props["layers"], props["model_height"]), (10, 50))
+        self.assertLessEqual(props["width"], 120)
+        boxes = [(loop.min(axis=0), loop.max(axis=0)) for (loop,) in layers.values()]
+        for n, (low, high) in enumerate(boxes):
+            self.assertGreaterEqual(min(low), 3.99)
+            for low2, high2 in boxes[:n]:
+                self.assertTrue((low >= high2 + 3.98).any() or (low2 >= high + 3.98).any())
+
+    def test_what_cannot_be_cut_is_refused(self):
+        box = trimesh.creation.box((40, 30, 12))
+        path = self.saved(trimesh.Trimesh(box.vertices, box.faces[:-1], process=False), "open.stl")
+        self.assertIn("3d.mesh.repair", self.slices(path)[0])
+        path = self.saved(box)
+        self.assertIn("does not fit", self.slices(path, sheet_width=30)[0])
+        self.assertIn("would need", self.slices(path, height=5000, thickness=1)[0])
+
+    def test_open_contours_and_holes_inside_the_number_band(self):
+        import runpy
+        helpers = runpy.run_path(os.path.join(os.path.dirname(ADAPTER), "slices.py"))
+        outside = np.array([[0., 0.], [40., 0.], [40., 40.], [0., 40.]])
+        with self.assertRaisesRegex(ValueError, "open"):
+            helpers["_loops"](np.stack([outside[:-1], outside[1:]], axis=1), 1e-6)
+        hole = np.array([[18., 5.], [22., 5.], [22., 6.], [18., 6.]])
+        x, y, room = helpers["_roomiest"]([outside, hole], 5)
+        self.assertGreater(room, 5)
+        self.assertFalse(18 <= x <= 22 and 5 - 2.5 <= y <= 6 + 2.5)
+
+    def test_numbers_can_be_left_out_and_runs_repeat(self):
+        path = self.saved(trimesh.creation.icosphere(subdivisions=2, radius=20))
+        self.assertEqual(self.slices(path, numbers=False)[2], [])
+        files = []
+        for _ in range(2):
+            self.slices(path)
+            with open(self.svg, "rb") as f:
+                files.append(f.read())
+        self.assertEqual(*files)
+
+
+class ReliefTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def saved(self, image, name="picture.png", **options):
+        path = os.path.join(self.tmp, name)
+        image.save(path, **options)
+        return path
+
+    def relief(self, path, **settings):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "image.convert.relief@1", "inputs": {"image": {"path": path}}, "settings": settings,
+            "output_dir": tempfile.mkdtemp(dir=self.tmp)}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8").stdout)
+        if "error" in reply:
+            return reply["error"]["message"], None
+        made = reply["result"]["outputs"]["mesh"]
+        self.mesh_path = made["path"]
+        return made["props"], trimesh.load_mesh(made["path"])
+
+    @staticmethod
+    def height(mesh, x, y):
+        """The height of the front at a place given as shares of the width and height."""
+        place = mesh.bounds[0][:2] + mesh.extents[:2] * (x, y)
+        front = mesh.vertices[mesh.vertices[:, 2] > 1e-6]
+        return front[np.hypot(*(front[:, :2] - place).T).argmin()][2]
+
+    @staticmethod
+    def corners():
+        """Black, but white at the top left and gray at the bottom right."""
+        image = Image.new("L", (120, 80), 0)
+        image.paste(255, (0, 0, 60, 40))
+        image.paste(128, (60, 40, 120, 80))
+        return image
+
+    def test_bright_parts_stand_out_and_nothing_is_mirrored(self):
+        props, mesh = self.relief(self.saved(self.corners()), width=60, depth=2, base=1, smooth=0)
+        self.assertTrue(mesh.is_volume)
+        np.testing.assert_allclose(mesh.extents, (60, 40, 3), atol=0.6)
+        self.assertEqual((props["width"], props["thickest"], props["watertight"]), (60, 3, True))
+        for x, y, wanted in ((0.2, 0.8, 3), (0.8, 0.8, 1), (0.2, 0.2, 1), (0.8, 0.2, 1 + 2 * 128 / 255)):
+            self.assertAlmostEqual(self.height(mesh, x, y), wanted, delta=0.02)
+
+    def test_a_lithophane_is_thick_where_the_photo_is_dark(self):
+        _, mesh = self.relief(self.saved(self.corners()), kind="lithophane", depth=2, base=1, smooth=0)
+        self.assertAlmostEqual(self.height(mesh, 0.2, 0.8), 1, delta=0.02)
+        self.assertAlmostEqual(self.height(mesh, 0.8, 0.8), 3, delta=0.02)
+        # A middle gray lets about a fifth of the light through, not half of it.
+        self.assertAlmostEqual(self.height(mesh, 0.8, 0.2), 1 + 2 * np.log((128 / 255) ** 2.2) / np.log(0.02), delta=0.02)
+
+    def test_the_longer_side_gets_the_width_and_phone_photos_stand_upright(self):
+        photo = self.corners().convert("RGB")
+        exif = Image.Exif()
+        exif[0x0112] = 6                    # turn right to see it upright
+        props, mesh = self.relief(self.saved(photo, "phone.jpg", exif=exif, quality=95), width=90, smooth=0)
+        self.assertAlmostEqual(props["height"], 90, delta=0.01)
+        self.assertAlmostEqual(props["width"], 60, delta=1)
+        self.assertGreater(self.height(mesh, 0.8, 0.8), self.height(mesh, 0.2, 0.8) + 1)
+
+    def test_cutouts_and_fine_depth_maps(self):
+        cutout = Image.new("RGBA", (80, 80), (255, 255, 255, 0))
+        cutout.paste((200, 200, 200, 255), (20, 20, 60, 60))
+        cutout.paste((90, 90, 90, 255), (20, 20, 40, 60))
+        _, mesh = self.relief(self.saved(cutout, "cutout.png"), depth=2, base=1, smooth=0)
+        self.assertAlmostEqual(self.height(mesh, 0.05, 0.5), 1, delta=0.01)
+        self.assertAlmostEqual(self.height(mesh, 0.65, 0.5), 3, delta=0.01)
+        slope = np.tile(np.linspace(20000, 21000, 200), (50, 1)).astype(np.uint16)
+        _, mesh = self.relief(self.saved(Image.fromarray(slope), "depth.png"), depth=10, detail=200, smooth=0.5)
+        steps = {round(z, 2) for z in mesh.vertices[:, 2]}
+        self.assertGreater(len(steps), 150)         # 8 bits would leave only four
+
+    def test_cutout_silhouette_and_keyed_depth_keep_the_base_flat(self):
+        image = Image.new("RGBA", (12, 8), (255, 255, 255, 0))
+        image.paste((255, 255, 255, 255), (3, 2, 9, 6))
+        values = np.full((8, 12), 65535, np.uint16)
+        values[2:6, 3:9] = 32768
+        for path, high in [(self.saved(image), 3), (self.saved(Image.fromarray(values), "deep.png", transparency=65535), 2)]:
+            props, mesh = self.relief(path, width=60, depth=2, base=1, smooth=0)
+            self.assertAlmostEqual(props["height"], 40)
+            self.assertAlmostEqual(self.height(mesh, 0.05, 0.5), 1, places=3)
+            self.assertAlmostEqual(self.height(mesh, 0.5, 0.5), high, places=3)
+
+    def test_separate_3mf_exports_are_identical_closed_solids(self):
+        path = self.saved(self.corners())
+        results = []
+        for _ in range(2):
+            _, mesh = self.relief(path, format="3mf")
+            self.assertTrue(mesh.is_volume)
+            with open(self.mesh_path, "rb") as f:
+                results.append(f.read())
+        self.assertTrue(results[0] == results[1])
+
+    def test_invert_formats_and_refusals(self):
+        path = self.saved(self.corners())
+        _, mesh = self.relief(path, invert=True, depth=2, base=1, smooth=0, format="glb")
+        self.assertAlmostEqual(self.height(mesh, 0.2, 0.8), 1, delta=0.02)
+        self.assertIn("even brightness", self.relief(self.saved(Image.new("RGB", (50, 50), "gray"), "flat.png"))[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ import numpy as np
 import skimage
 from PIL import ExifTags, Image, ImageCms
 from scipy import ndimage
-from skimage import color, feature, filters, io, measure, metrics, restoration, transform, util
+from skimage import color, exposure, feature, filters, io, measure, metrics, restoration, transform, util
 
 PROVIDER = "scikit-image"
 # Phones often store a photo sideways with an EXIF orientation tag; these turn it the way viewers show it.
@@ -257,7 +257,10 @@ def _place(quad, middles, wrap):
 
 def _in_colours_of(rgb, path, icc):
     """The design in the colour space of the photo, so that the photo can keep its profile."""
-    own, icc = _profile(path) or SRGB, icc or SRGB
+    return _convert_profile(rgb, _profile(path) or SRGB, icc or SRGB)
+
+
+def _convert_profile(rgb, own, icc):
     if own == icc:
         return rgb
     picture = Image.fromarray(util.img_as_ubyte(np.clip(rgb, 0, 1)))
@@ -339,6 +342,64 @@ MOST_LOOKS = 24_000_000
 SRGB = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
 
 
+def _root(matrix, power):
+    """A power of a symmetric matrix, such as its square root."""
+    values, axes = np.linalg.eigh(matrix)
+    return axes @ np.diag(np.maximum(values, 1e-6) ** power) @ axes.T
+
+
+def color_match(inp, s, out_dir, reference):
+    rgb, alpha = _load_rgb(inp)
+    icc = _profile(inp)
+    wanted, cover = _load_rgb(reference)
+    # rgb2lab and lab2rgb work in sRGB, independently of the input profiles.
+    original = rgb
+    rgb = _convert_profile(original, icc or SRGB, SRGB)
+    wanted = _in_colours_of(wanted, reference, SRGB)
+    # Colours under fully transparent pixels are never seen, so they must not sway the match.
+    visible = np.ones(rgb.shape[:2], bool) if alpha is None else alpha > 0
+    shown = np.ones(wanted.shape[:2], bool) if cover is None else cover > 0
+    if not visible.any() or not shown.any():
+        raise ValueError("one of the pictures is completely transparent, so it has no colours to match")
+    lab = color.rgb2lab(np.clip(rgb[visible], 0, 1))
+    samples = wanted[shown]
+    exact = s.get("method", "balanced") == "exact"
+    if not exact and len(samples) > 2_000_000:
+        # A fixed stride can skip a whole colour in a striped or dithered reference.
+        indices = np.random.default_rng(0).integers(len(samples), size=2_000_000)
+        samples = samples[indices]
+    samples = np.clip(samples, 0, 1)
+    goal = color.rgb2lab(samples)
+    if exact:
+        near = exposure.match_histograms(np.clip(rgb[visible], 0, 1), samples, channel_axis=-1)
+        moved = color.rgb2lab(near)
+    else:
+        # The straight change of colour that gives both pictures one average and one spread (Monge-Kantorovich).
+        here, there = np.cov(lab.T, ddof=0), np.cov(goal.T, ddof=0)
+        half, back = _root(here, 0.5), _root(here, -0.5)
+        turn = back @ _root(half @ there @ half, 0.5) @ back
+        # A nearly plain picture would turn its noise into loud colour, so its spread grows at most threefold.
+        values, axes = np.linalg.eigh(turn)
+        turn = axes @ np.diag(np.minimum(values, 3)) @ axes.T
+        moved = (lab - lab.mean(axis=0)) @ turn + goal.mean(axis=0)
+    if s.get("keep_brightness", False):
+        moved[:, 0] = lab[:, 0]
+    strength = float(s.get("strength", 1))
+    moved = lab + (moved - lab) * strength
+    result = rgb.copy()
+    result[visible] = np.clip(color.lab2rgb(np.clip(moved, (0, -128, -128), (100, 127, 127))), 0, 1)
+    result = _convert_profile(result, SRGB, icc or SRGB) if strength else original
+    result[~visible] = original[~visible]
+    made = _save_png(result, alpha, out_dir, icc=icc, dpi=_resolution(inp))
+    # Compare the rounded, in-gamut pixels a reader actually sees.
+    saved = util.img_as_float(util.img_as_ubyte(np.clip(result, 0, 1)))
+    after = color.rgb2lab(_convert_profile(saved, icc or SRGB, SRGB)[visible])
+    # How far apart the average colours are, in steps that people can just about see.
+    made["image"]["props"]["difference_before"] = round(float(np.linalg.norm(lab.mean(axis=0) - goal.mean(axis=0))), 2)
+    made["image"]["props"]["difference_after"] = round(float(np.linalg.norm(after.mean(axis=0) - goal.mean(axis=0))), 2)
+    return made
+
+
 def analyze_compare(inp, s, out_dir):
     rgb1, alpha1 = _load_rgb(inp)
     ref_path = str(s.get("reference") or "").strip()
@@ -372,9 +433,63 @@ def analyze_compare(inp, s, out_dir):
                                  "mse": report["mse"], "identical": report["identical"]}}}
 
 
+def _plate_strip(a, b, c, tolerance):
+    """Select an observed RGB triple before smoothing out small exposure differences."""
+    def distance(x, y):
+        return np.mean(np.abs(x - y), axis=-1)
+
+    # The medoid of three samples is opposite the longest edge of their distance triangle.
+    # Resolve ties in input order. Independent channel medians can invent a fourth colour.
+    opposite = np.stack([distance(b, c), distance(a, c), distance(a, b)])
+    which = opposite.argmax(axis=0)[..., None]
+    center = np.where(which == 0, a, np.where(which == 1, b, c))
+    if tolerance == 0:
+        return center
+
+    total = np.zeros_like(center)
+    count = np.zeros(center.shape[:2], dtype=np.uint8)
+    for sample in (a, b, c):
+        close = distance(sample, center) <= tolerance
+        np.add(total, sample, out=total, where=close[..., None])
+        count += close
+    # Two identical readings establish the background even if the obstruction is a similar colour.
+    exact_pair = (opposite == 0).any(axis=0)
+    return np.where(exact_pair[..., None], center, total / count[..., None])
+
+
+def composite_clean_plate(inp, s, out_dir, middle, last):
+    """Build a still plate where each background pixel is clear in at least two frames."""
+    tolerance = s.get("tolerance", 0.035)
+    icc = _profile(inp)
+
+    def read(path, shape=None):
+        with Image.open(path) as frame:
+            if getattr(frame, "n_frames", 1) > 1:
+                raise ValueError("Choose one still image from each moment")
+        rgb, alpha = _load_rgb(path)
+        if alpha is not None and alpha.min() < 1:
+            raise ValueError("Flatten all three frames before making a plate")
+        if shape is not None and rgb.shape != shape:
+            raise ValueError("Use three aligned images of the same dimensions")
+        return _in_colours_of(rgb, path, icc).astype(np.float32)
+
+    first = read(inp)
+    second = read(middle, first.shape)
+    third = read(last, first.shape)
+    # Reuse the first frame and bound temporary distance buffers on large photos.
+    height, width = first.shape[:2]
+    rows = max(1, 262144 // width)
+    for top in range(0, height, rows):
+        band = slice(top, top + rows)
+        first[band] = _plate_strip(first[band], second[band], third[band], tolerance)
+    return _save_png(first, None, out_dir, icc=icc, dpi=_resolution(inp))
+
+
 HANDLERS = {
+    "image.composite.clean-plate": composite_clean_plate,
     "image.analyze.compare": analyze_compare,
     "image.analyze.sharpness": analyze_sharpness,
+    "image.color.match": color_match,
     "image.composite.mockup": composite_mockup,
     "image.filter.denoise": filter_denoise,
     "image.filter.edge-detect": filter_edge_detect,

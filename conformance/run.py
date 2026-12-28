@@ -37,6 +37,8 @@ FIXTURES = {
     "Any": os.path.join(ROOT, "conformance", "fixtures", "image", "landscape.png"),
 }
 CAPABILITY_FIXTURES = {
+    "video.transform.flatten-360": os.path.join(ROOT, "conformance", "fixtures", "video", "room-360.mp4"),
+    "video.composite.green-screen": os.path.join(ROOT, "conformance", "fixtures", "video", "green-screen.mp4"),
     "image.organize.deduplicate": os.path.join(ROOT, "conformance", "fixtures", "archive", "photos.zip"),
     "image.analyze.duplicates": os.path.join(ROOT, "conformance", "fixtures", "archive", "photos.zip"),
     "image.composite.panorama": os.path.join(ROOT, "conformance", "fixtures", "image", "panorama-left.jpg"),
@@ -71,6 +73,7 @@ CAPABILITY_FIXTURES = {
 }
 
 EXTRA_FIXTURES = {      # when a second input needs more than any file of its type
+    "video.timeline.chapters": {"chapters": os.path.join(ROOT, "conformance", "fixtures", "text", "chapters.txt")},
     "font.merge.combine": {"other": os.path.join(ROOT, "conformance", "fixtures", "font", "greek.ttf")},
     "image.composite.panorama": {"following": os.path.join(ROOT, "conformance", "fixtures", "image", "panorama-right.jpg")},
     "animation.sprite.unpack": {"atlas": os.path.join(ROOT, "conformance", "fixtures", "data", "sprites.json")},

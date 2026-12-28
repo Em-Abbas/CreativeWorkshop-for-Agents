@@ -1,4 +1,4 @@
-"""ezdxf provider: speaks provider-protocol@1 and turns SVG drawings into DXF files for cutting machines and CAD."""
+"""ezdxf provider: speaks provider-protocol@1 and turns SVG drawings into files for cutting and embroidery machines."""
 import json
 import os
 import sys
@@ -13,6 +13,7 @@ from ezdxf import units as dxf_units  # noqa: E402
 
 import artwork  # noqa: E402
 import cut  # noqa: E402
+import embroidery  # noqa: E402
 
 PROVIDER = "ezdxf"
 NOTHING = "this SVG shows no shapes or lines that are large enough to cut"
@@ -161,7 +162,7 @@ def convert_dxf(inp, s, out_dir):
     return {"drawing": {"path": path, "format": "dxf", "props": props}}
 
 
-HANDLERS = {"vector.convert.dxf": convert_dxf}
+HANDLERS = {"vector.convert.dxf": convert_dxf, "vector.convert.embroidery": embroidery.convert}
 
 
 class Unsupported(Exception):

@@ -2149,10 +2149,10 @@ class ExtractAttachmentsTests(AdapterTestCase):
             doc.save(path)
         return path
 
-    def extract(self, source):
+    def extract(self, source, **settings):
         self.out = tempfile.mkdtemp(dir=self.tmp)
         return self.call({"method": "invoke", "params": {
-            "capability": "document.extract.attachments@1", "settings": {},
+            "capability": "document.extract.attachments@1", "settings": settings,
             "inputs": {"document": {"path": source, "format": "pdf"}}, "output_dir": self.out,
         }})[0]
 
@@ -2176,6 +2176,13 @@ class ExtractAttachmentsTests(AdapterTestCase):
         first, second = (self.extract(source)["result"]["outputs"]["archive"]["path"] for _ in range(2))
         with open(first, "rb") as a, open(second, "rb") as b:
             self.assertEqual(a.read(), b.read())
+
+    def test_review_can_request_an_empty_manifest(self):
+        record = self.extract(PDF, allow_empty=True)["result"]["outputs"]["archive"]
+        self.assertEqual(record["props"]["count"], 0)
+        with zipfile.ZipFile(record["path"]) as archive:
+            self.assertEqual(archive.namelist(), ["manifest.json"])
+            self.assertEqual(json.loads(archive.read("manifest.json")), {"files": []})
 
     def test_says_when_a_pdf_has_no_embedded_files(self):
         reply = self.extract(PDF)

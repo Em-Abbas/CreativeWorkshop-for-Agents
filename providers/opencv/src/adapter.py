@@ -197,7 +197,23 @@ def stitch_panorama(path, settings, out_dir, following):
                             "'kind'") from exc
 
 
-HANDLERS = {"image.composite.panorama": ("image", stitch_panorama),
+def merge_exposures(path, settings, out_dir, following):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import exposures
+    import photos
+    try:
+        return {"image": exposures.merge([path, following, *photos.split_paths(settings.get("extra_images"))],
+                                         settings, out_dir)}
+    except photos.Unreadable as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the path and the file") from exc
+    except exposures.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "use the darker and brighter photos of one bracketed shot, straight from the camera") from exc
+
+
+HANDLERS = {"image.composite.merge-exposures": ("image", merge_exposures),
+            "image.composite.panorama": ("image", stitch_panorama),
             "video.analyze.global-motion": ("video", global_motion_report),
             "video.analyze.track-faces": ("video", track_faces),
             "video.composite.replace-surface": ("video", replace_surface),

@@ -16,6 +16,9 @@ import numpy as np
 from ezdxf import path as dxf_path
 from shapely.geometry import LineString, Point, Polygon
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))       # tests run isolated: name our own folder
+from test_embroidery import EmbroideryTests  # noqa: E402,F401
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 MARK = os.path.join(ROOT, "conformance", "fixtures", "vector", "mark.svg")
@@ -291,7 +294,7 @@ class DxfTests(unittest.TestCase):
         described, unknown, missing = self.call(
             {"method": "describe"}, {"method": "dance"},
             {"method": "invoke", "params": {"capability": "vector.convert.nothing", "inputs": {}, "output_dir": self.tmp}})
-        self.assertEqual(described["result"]["bindings"], ["vector.convert.dxf@1"])
+        self.assertEqual(described["result"]["bindings"], ["vector.convert.dxf@1", "vector.convert.embroidery@1"])
         self.assertEqual(unknown["error"]["data"]["code"], "protocol.unknown-method")
         self.assertEqual(missing["error"]["data"]["code"], "provider.unsupported")
 

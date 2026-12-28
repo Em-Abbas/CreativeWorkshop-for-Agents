@@ -28,6 +28,7 @@ entry: src/adapter.py
 fusable: false
 
 bindings:
+  - image.composite.merge-exposures@1
   - image.composite.panorama@1
   - video.analyze.global-motion@1
   - video.analyze.track-faces@1
@@ -35,7 +36,7 @@ bindings:
   - video.generate.blocking@1
   - video.restore.remove-object@1
 
-version: 0.4.0
+version: 0.5.0
 status: experimental
 license: Apache-2.0
 maintainers: []

@@ -1672,6 +1672,83 @@ class Adapter(unittest.TestCase):
         self.assertEqual(kit_hashes[0], kit_hashes[1])
         self.assertEqual(card_hashes[0], card_hashes[1])
 
+    def pack(self, **maps):
+        return self.call({"method": "invoke", "params": {
+            "capability": "material.texture.channel-pack@1", "settings": {},
+            "inputs": {name: {"path": path} for name, path in maps.items()}, "output_dir": self.dir}})[0]
+
+    def gray_maps(self, **values):
+        return {name: self.png(f"{name}.png", Image.new("L", (4, 3), value)) for name, value in values.items()}
+
+    def test_channel_pack_puts_each_map_in_its_channel(self):
+        maps = self.gray_maps(red=10, green=20, blue=30, alpha=0)
+        for names, mode, pixel in ((("red", "green", "blue"), "RGB", (10, 20, 30)),
+                                   (("alpha", "blue", "green", "red"), "RGBA", (10, 20, 30, 0))):
+            with self.subTest(mode=mode):
+                out = self.pack(**{name: maps[name] for name in names})["result"]["outputs"]["image"]
+                packed = _open_copy(out["path"])
+                self.assertEqual((out["format"], packed.mode, packed.size), ("png", mode, (4, 3)))
+                self.assertEqual(packed.getcolors(), [(12, pixel)])  # colour survives where alpha is 0
+
+    def test_channel_pack_reads_every_kind_of_gray_file(self):
+        ramp = Image.frombytes("L", (256, 1), bytes(range(256)))
+        deep = Image.frombytes("I;16", (256, 1), b"".join(struct.pack("<H", v * 257) for v in range(256)))
+        indexed = Image.frombytes("P", (256, 1), bytes(range(255, -1, -1)))
+        indexed.putpalette([v for v in range(255, -1, -1) for _ in range(3)])
+        clear = ramp.convert("RGBA")
+        clear.putalpha(0)
+        plain = self.png("ramp.png", ramp)
+        for name, image in (("16-bit", deep), ("palette", indexed), ("rgb", ramp.convert("RGB")), ("rgba", clear)):
+            with self.subTest(kind=name):
+                out = self.pack(red=plain, green=self.png("map.png", image), blue=plain)["result"]["outputs"]["image"]
+                self.assertEqual(_open_copy(out["path"]).getchannel("G").tobytes(), ramp.tobytes())
+
+    def test_channel_pack_refuses_maps_of_another_size(self):
+        maps = self.gray_maps(red=10, green=20, blue=30)
+        for name in ("green", "blue", "alpha"):
+            with self.subTest(map=name):
+                other = self.png("other.png", Image.new("L", (8, 5)))
+                message = self.pack(**{**maps, name: other})["error"]["data"]["message"]
+                self.assertIn(f"the {name} map is 8x5 but the red map is 4x3", message)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "image.png")))
+
+    def test_channel_pack_turns_maps_upright_before_comparing_sizes(self):
+        maps = self.gray_maps(red=10, blue=30)
+        turned = Image.new("L", (3, 4), 0)
+        turned.putpixel((0, 3), 255)  # bottom left, shown top left after a clockwise quarter turn
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        path = os.path.join(self.dir, "turned.png")
+        turned.save(path, exif=exif)
+        packed = _open_copy(self.pack(green=path, **maps)["result"]["outputs"]["image"]["path"])
+        self.assertEqual((packed.size, packed.getpixel((0, 0))), ((4, 3), (10, 255, 30)))
+        self.assertNotIn(0x0112, packed.getexif())
+
+    def test_channel_pack_refuses_multiple_frames_and_32_bit_samples(self):
+        maps = self.gray_maps(red=10, green=20)
+        pages = os.path.join(self.dir, "pages.tiff")
+        Image.new("L", (4, 3), 1).save(pages, save_all=True, append_images=[Image.new("L", (4, 3), 2)])
+        floats = os.path.join(self.dir, "floats.tiff")
+        Image.new("F", (4, 3), 0.5).save(floats)
+        for path, reason in ((pages, "single-frame"), (floats, "blue map has 32-bit samples")):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, self.pack(blue=path, **maps)["error"]["data"]["message"])
+
+    def test_channel_pack_drops_profile_and_transparency_and_repeats_exactly(self):
+        maps = self.gray_maps(green=20, blue=30)
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        maps["red"] = os.path.join(self.dir, "profiled.png")
+        Image.new("RGB", (4, 3), (10, 10, 10)).save(maps["red"], icc_profile=profile, transparency=(10, 10, 10))
+        results = []
+        for _ in range(2):
+            path = self.pack(**maps)["result"]["outputs"]["image"]["path"]
+            packed = _open_copy(path)
+            self.assertNotIn("icc_profile", packed.info)
+            self.assertFalse(packed.has_transparency_data)
+            with open(path, "rb") as f:
+                results.append(f.read())
+        self.assertEqual(results[0], results[1])
+
 
 if __name__ == "__main__":
     unittest.main()

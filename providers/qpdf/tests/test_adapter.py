@@ -243,5 +243,176 @@ class QpdfTests(unittest.TestCase):
                 self.assertEqual(files[0], files[1])
 
 
+class LetterheadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def pdf(self, name, *marks, size=(595, 842), rotate=0):
+        """One page per mark; each mark is a comment in the drawing commands that no other page has."""
+        path = os.path.join(self.tmp, name)
+        with pikepdf.new() as pdf:
+            for mark in marks:
+                page = pdf.add_blank_page(page_size=size)
+                page.Contents = pdf.make_stream(f"/{mark} BMC 0 0 100 50 re f EMC".encode())
+                if rotate:
+                    page.Rotate = rotate
+            pdf.save(path)
+        return path
+
+    def stamp(self, document, letterhead, **settings):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "document.pdf.letterhead@1", "settings": settings, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+            "inputs": {"document": {"path": document}, "letterhead": {"path": letterhead}}}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8").stdout)
+        return reply["result"]["outputs"]["document"] if "result" in reply else reply["error"]["message"]
+
+    def drawn(self, path):
+        """For every page the marks in the order they are painted, and where the first design ends up."""
+        order, places = [], []
+        with pikepdf.open(path) as pdf:
+            for page in pdf.pages:
+                marks, stack, here = [], [], pikepdf.Matrix()
+                for operands, operator in pikepdf.parse_content_stream(page):
+                    name = str(operator)
+                    if name == "q":
+                        stack.append(here)
+                    elif name == "Q":
+                        here = stack.pop()
+                    elif name == "cm":
+                        here = pikepdf.Matrix(*map(float, operands)) @ here
+                    elif name == "BMC":
+                        marks.append(str(operands[0])[1:])
+                    elif name == "Do":
+                        form = page.Resources.XObject[str(operands[0])]
+                        marks.append(re.search(rb"/(\w+) BMC", form.read_bytes())[1].decode())
+                        matrix = pikepdf.Matrix(*map(float, form.get("/Matrix", (1, 0, 0, 1, 0, 0)))) @ here
+                        x0, y0, x1, y1 = map(float, form.BBox)
+                        ends = [matrix.transform(point) for point in ((x0, y0), (x1, y1))]
+                        places.append([round(v) for v in (min(p[0] for p in ends), min(p[1] for p in ends),
+                                                          max(p[0] for p in ends), max(p[1] for p in ends))])
+                order.append(marks)
+        return order, places
+
+    def test_first_and_following_pages_get_their_own_design(self):
+        letter, paper = self.pdf("letter.pdf", "A", "B", "C"), self.pdf("paper.pdf", "Front", "Next")
+        for settings, wanted in (({}, [["Front", "A"], ["Next", "B"], ["Next", "C"]]),
+                                 ({"following_pages": "same"}, [["Front", "A"], ["Front", "B"], ["Front", "C"]]),
+                                 ({"following_pages": "plain"}, [["Front", "A"], ["B"], ["C"]]),
+                                 ({"placement": "on-top"}, [["A", "Front"], ["B", "Next"], ["C", "Next"]]),
+                                 ({"pages": "2-3"}, [["A"], ["Front", "B"], ["Next", "C"]])):
+            with self.subTest(settings=settings):
+                made = self.stamp(letter, paper, **settings)
+                self.assertEqual(self.drawn(made["path"])[0], wanted)
+                self.assertEqual(made["props"]["pages_with_letterhead"], sum(len(page) == 2 for page in wanted))
+
+    def test_one_page_of_design_serves_every_page_and_is_stored_once(self):
+        single = self.pdf("paper.pdf", "Front")
+        made = self.stamp(self.pdf("long.pdf", *"ABCDEFGHIJ"), single)
+        self.assertEqual(self.drawn(made["path"])[0], [["Front", mark] for mark in "ABCDEFGHIJ"])
+        with pikepdf.open(made["path"]) as pdf:
+            self.assertEqual(sum(isinstance(thing, pikepdf.Stream) and thing.get("/Subtype") == "/Form" for thing in pdf.objects), 1)
+        self.assertIn("only one page", self.stamp(self.pdf("letter.pdf", "A"), single, following_pages="second"))
+
+    def test_other_paper_sizes_keep_the_shape_of_the_design(self):
+        made = self.stamp(self.pdf("letter.pdf", "A", size=(612, 792)), self.pdf("paper.pdf", "Front"))
+        (left, bottom, right, top), = self.drawn(made["path"])[1]
+        self.assertEqual((bottom, top), (0, 792))
+        self.assertAlmostEqual((right - left) / (top - bottom), 595 / 842, delta=0.005)
+        self.assertAlmostEqual(left, 612 - right, delta=1)
+
+    def test_a_turned_page_gets_the_design_upright(self):
+        turned = self.pdf("turned.pdf", "A", size=(842, 595), rotate=90)        # stored lying down, shown upright
+        made = self.stamp(turned, self.pdf("paper.pdf", "Front"))
+        self.assertEqual(self.drawn(made["path"])[1], [[0, 0, 842, 595]])
+
+    def test_links_and_repeatable_files(self):
+        path = self.pdf("letter.pdf", "A")
+        with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+            pdf.pages[0].Annots = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
+                Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link, Rect=[0, 0, 50, 50],
+                A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI="https://example.com")))])
+            pdf.save(path)
+        paper, files = self.pdf("paper.pdf", "Front"), []
+        for _ in range(2):
+            with open(self.stamp(path, paper)["path"], "rb") as f:
+                files.append(f.read())
+        self.assertEqual(*files)
+        self.assertIn(b"https://example.com", files[0])
+
+
+class AttachTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def saved(self, name, data=b"month,sales\n1,20\n"):
+        path = os.path.join(self.tmp, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def attach(self, file, *more, document=SAMPLE_PDF, **settings):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "document.pdf.attach@1", "settings": {"extra_files": ",".join(more), **settings},
+            "output_dir": tempfile.mkdtemp(dir=self.tmp),
+            "inputs": {"document": {"path": document}, "file": {"path": file}}}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8").stdout)
+        return reply["result"]["outputs"]["document"] if "result" in reply else reply["error"]["message"]
+
+    def test_repeated_bytes_keep_distinct_names_and_skip_matching_pairs(self):
+        first, second = self.saved("a.csv"), self.saved("b.csv")
+        again = self.attach(first, second, first)
+        self.assertEqual(again["props"]["attached"], ["a.csv", "b.csv"])
+        self.assertEqual(again["props"]["already_attached"], ["a.csv"])
+
+    def test_leaves_room_for_the_archive_manifest_and_normalizes_collisions(self):
+        result = self.attach(self.saved("manifest.json"), self.saved("one/café.csv"), self.saved("two/cafe\u0301.csv", b"2"))
+        names = result["props"]["attached"]
+        self.assertEqual(names[0], "manifest (2).json")
+        self.assertTrue(names[2].endswith(" (2).csv"))
+
+    def test_files_come_back_byte_for_byte_with_name_type_and_note(self):
+        table, picture = self.saved("Umsätze 2026.csv"), self.saved("logo.png", bytes(range(256)))
+        made = self.attach(table, picture, description="Behind chart 2", role="data")
+        self.assertEqual((made["props"]["attached"], made["props"]["pages"]), (["Umsätze 2026.csv", "logo.png"], 2))
+        with pikepdf.open(made["path"]) as pdf:
+            self.assertEqual(set(pdf.attachments), {"Umsätze 2026.csv", "logo.png"})
+            spec = pdf.attachments["Umsätze 2026.csv"]
+            self.assertEqual((spec.get_file().read_bytes(), spec.get_file().mime_type, spec.description),
+                             (b"month,sales\n1,20\n", "text/csv", "Behind chart 2"))
+            self.assertEqual(pdf.attachments["logo.png"].get_file().read_bytes(), bytes(range(256)))
+            self.assertEqual([(str(item.UF), str(item.AFRelationship)) for item in pdf.Root.AF],
+                             [("Umsätze 2026.csv", "/Data"), ("logo.png", "/Data")])
+            self.assertGreaterEqual(pdf.pdf_version, "1.7")
+
+    def test_two_files_with_one_name_are_both_kept_and_copies_are_not_repeated(self):
+        first, second = self.saved("jan/report.csv", b"1"), self.saved("feb/Report.csv", b"2")
+        made = self.attach(first, second)
+        self.assertEqual(made["props"]["attached"], ["report.csv", "Report (2).csv"])
+        again = self.attach(first, self.saved("notes.md", b"# Notes"), document=made["path"])
+        self.assertEqual((again["props"]["attached"], again["props"]["already_attached"], again["props"]["attachments"]),
+                         (["notes.md"], ["report.csv"], 3))
+
+    def test_the_panel_opens_only_on_request_and_runs_repeat(self):
+        table = self.saved("table.csv")
+        with pikepdf.open(self.attach(table)["path"]) as pdf:
+            self.assertNotIn("/PageMode", pdf.Root)
+        files = []
+        for _ in range(2):
+            made = self.attach(table, open_panel=True)
+            with open(made["path"], "rb") as f:
+                files.append(f.read())
+        self.assertEqual(*files)
+        with pikepdf.open(made["path"]) as pdf:
+            self.assertEqual(str(pdf.Root.PageMode), "/UseAttachments")
+
+    def test_a_missing_file_stops_the_run(self):
+        self.assertIn("gone.csv", self.attach(self.saved("table.csv"), os.path.join(self.tmp, "gone.csv")))
+
+
 if __name__ == "__main__":
     unittest.main()

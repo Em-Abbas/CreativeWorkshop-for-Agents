@@ -9,6 +9,10 @@ import manifold3d
 import numpy as np
 import trimesh
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import relief  # noqa: E402
+import slices  # noqa: E402
+
 PROVIDER = "trimesh"
 
 
@@ -136,7 +140,7 @@ def _write_obj(model, parts, out):
             f.write(line + "\n")
 
 
-def _export_mesh(mesh, out_dir, fmt):
+def _export_mesh(mesh, out_dir, fmt, *, stable_plate=False):
     out = os.path.join(out_dir, f"mesh.{fmt}")
     options = {"embed_buffers": True} if fmt == "gltf" else {}
     if fmt == "ply" and mesh.visual.kind == "texture":      # PLY holds no picture: give each corner its colour
@@ -145,6 +149,8 @@ def _export_mesh(mesh, out_dir, fmt):
         if mesh.visual.kind == "texture" and not _has_picture(mesh):
             _color_corners_by_material(mesh)
         _write_obj(mesh, [mesh], out)
+    elif fmt == "3mf" and stable_plate:
+        relief.write_3mf(mesh, out)
     else:
         mesh.export(out, file_type=fmt, **options)
     return {"mesh": {"path": out, "format": fmt,
@@ -417,6 +423,18 @@ def format_convert(inp, s, out_dir):
     return _export_mesh(mesh, out_dir, fmt)
 
 
+def format_slices(inp, s, out_dir):
+    mesh = _welded(_load_mesh(inp))
+    if not mesh.is_watertight:
+        raise ValueError("the model has gaps, so its layers would have open outlines. Run 3d.mesh.repair on it first")
+    up = str(s.get("up", "auto"))
+    if up == "auto":        # printing formats stand on z, animation formats on y
+        up = "z" if os.path.splitext(inp)[1].lower() in (".stl", ".3mf", ".ply") else "y"
+    out = os.path.join(out_dir, "layers.svg")
+    props = slices.write(mesh, "xyz".index(up), s, out)
+    return {"vector": {"path": out, "format": "svg", "props": props}}
+
+
 def _offset(value):
     try:
         place = [float(part) for part in str(value).split(",")]
@@ -480,14 +498,23 @@ def mesh_boolean(inp, s, out_dir, tool):
     return made
 
 
+def image_convert_relief(inp, s, out_dir):
+    mesh, props = relief.build(inp, s)
+    made = _export_mesh(mesh, out_dir, str(s.get("format", "stl")), stable_plate=True)
+    made["mesh"]["props"].update(props)
+    return made
+
+
 HANDLERS = {
     "3d.analyze.inspect": analyze_inspect,
     "3d.analyze.measure": analyze_measure,
     "3d.format.convert": format_convert,
+    "3d.format.slices": format_slices,
     "3d.mesh.boolean": mesh_boolean,
     "3d.mesh.decimate": mesh_decimate,
     "3d.mesh.repair": mesh_repair,
     "3d.mesh.transform": mesh_transform,
+    "image.convert.relief": image_convert_relief,
 }
 
 
@@ -495,8 +522,9 @@ def invoke(params):
     cap = params["capability"].split("@")[0]
     if cap not in HANDLERS:
         raise LookupError(cap)
-    others = {name: item["path"] for name, item in params["inputs"].items() if name != "mesh"}
-    return {"outputs": HANDLERS[cap](params["inputs"]["mesh"]["path"],
+    primary = "image" if cap == "image.convert.relief" else "mesh"
+    others = {name: item["path"] for name, item in params["inputs"].items() if name != primary}
+    return {"outputs": HANDLERS[cap](params["inputs"][primary]["path"],
                                      params.get("settings") or {}, params["output_dir"], **others)}
 
 

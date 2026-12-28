@@ -793,5 +793,94 @@ class Panorama(unittest.TestCase):
             self.assertEqual(photos.profile(f.read()), icc)
 
 
+class MergeExposures(unittest.TestCase):
+    """A room and a window: the left half is far darker than the right, so no single photo shows both."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.dir, random = tmp.name, np.random.default_rng(3)
+        scene = cv2.resize(random.integers(60, 200, (20, 30, 3), np.uint8), (900, 600), interpolation=cv2.INTER_CUBIC)
+        for x, y, size, *color in random.integers((0, 0, 8, 20, 20, 20), (900, 600, 45, 235, 235, 235), (400, 6)).tolist():
+            cv2.rectangle(scene, (x, y), (x + size, y + size // 2 + 5), color, -1)
+        cls.light = (scene / 255.0) * np.where(np.arange(900) < 450, 0.06, 4.0)[None, :, None]
+        cls.dark, cls.normal, cls.bright = cls.shot(0.25, "dark.png"), cls.shot(2, "normal.png"), cls.shot(14, "bright.png")
+
+    @classmethod
+    def shot(cls, exposure, name, turn=0.0, x=0, y=0):
+        picture = (np.clip(cls.light * exposure, 0, 1) ** (1 / 2.2) * 255).astype(np.uint8)
+        move = cv2.getRotationMatrix2D((450, 300), turn, 1)
+        move[:, 2] += x, y
+        path = os.path.join(cls.dir, name)
+        cv2.imwrite(path, cv2.warpAffine(picture, move, (900, 600), flags=cv2.INTER_CUBIC)[50:550, 50:850])
+        return path
+
+    def call(self, capability, path, settings=None, **others):
+        out = tempfile.mkdtemp(dir=self.dir)
+        inputs = {"image": {"path": path}, **{name: {"path": other} for name, other in others.items()}}
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": capability, "inputs": inputs, "settings": settings or {}, "output_dir": out}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+        return reply["result"]["outputs"] if "result" in reply else reply["error"]["data"]
+
+    def merge(self, path, following, *more, **settings):
+        return self.call("image.composite.merge-exposures@1", path, {"extra_images": ",".join(more), **settings},
+                         following=following)
+
+    @staticmethod
+    def detail(path):
+        """How much there is to see in the dark room and in the bright window."""
+        picture = cv2.imread(path)
+        third = picture.shape[1] // 3
+        return picture[:, :third].std(), picture[:, -third:].std()
+
+    def test_both_the_room_and_the_window_show(self):
+        image = self.merge(self.dark, self.normal, self.bright)["image"]
+        self.assertGreaterEqual(image["props"]["width"], 795)        # photos from a tripod lose next to nothing
+        steady = self.merge(self.dark, self.normal, self.bright, align=False)["image"]["props"]
+        self.assertEqual((steady["width"], steady["height"]), (800, 500))
+        self.assertGreater(min(self.detail(image["path"])), 18)
+        for path in (self.dark, self.normal, self.bright):
+            self.assertLess(min(self.detail(path)), 15)
+
+    def test_photos_taken_by_hand_are_lined_up(self):
+        shaken = (self.shot(0.25, "dark2.png", 0.6, 9, -6), self.normal, self.shot(14, "bright2.png", -0.5, -12, 5))
+        image = self.merge(*shaken)["image"]
+        self.assertTrue(750 < image["props"]["width"] < 800)         # the edges they do not share are gone
+
+        def closeness(path):
+            """How well the result matches the steady one, at the best offset."""
+            steady = cv2.imread(self.merge(self.dark, self.normal, self.bright)["image"]["path"])
+            return cv2.matchTemplate(steady, cv2.imread(path)[60:-60, 60:-60], cv2.TM_CCOEFF_NORMED).max()
+
+        self.assertGreater(closeness(image["path"]), 0.98)
+        self.assertLess(closeness(self.merge(*shaken, align=False)["image"]["path"]), 0.97)
+
+    def test_the_same_photos_give_the_same_file(self):
+        first, second = (self.merge(self.dark, self.normal, self.bright)["image"]["path"] for _ in range(2))
+        with open(first, "rb") as one, open(second, "rb") as two:
+            self.assertEqual(one.read(), two.read())
+
+    def test_photos_that_cannot_be_merged_are_refused(self):
+        small = os.path.join(self.dir, "small.png")
+        cv2.imwrite(small, cv2.imread(self.normal)[:200, :300])
+        self.assertIn("300x200", self.merge(self.dark, small)["message"])
+        missing = self.merge(self.dark, self.normal, os.path.join(self.dir, "gone.png"))
+        self.assertEqual(missing["code"], "input.unreadable")
+
+    def test_the_colour_profile_stays(self):
+        import photos
+        icc = b"\0" * 16 + b"RGB " + b"\0" * 108
+        tagged = []
+        for path in (self.dark, self.bright):
+            tagged.append(path[:-4] + "-icc.png")
+            photos.write(tagged[-1], cv2.imread(path), icc)
+        self.assertIn("same colour profile", self.merge(tagged[0], self.bright)["message"])
+        with open(self.merge(*tagged)["image"]["path"], "rb") as f:
+            self.assertEqual(photos.profile(f.read()), icc)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1208,6 +1208,38 @@ class Cache(unittest.TestCase):
                 s["pipeline"].plan("media.provenance.sign", [FIXTURE], {"key_path": path, "cert_path": path})
                 put.assert_called_once_with(FIXTURE, "Image")
 
+    def test_attachment_names_and_extra_file_contents_affect_cache(self):
+        pdf = os.path.join(ROOT, "conformance", "fixtures", "document", "sample.pdf")
+        calls = []
+
+        def attach(method, params):
+            calls.append(params["settings"])
+            out = shutil.copy(pdf, os.path.join(params["output_dir"], "document.pdf"))
+            return {"outputs": {"document": {"path": out, "format": "pdf"}}}
+
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("one.csv", "two.csv", "Q1, Q2.csv"):
+                with open(os.path.join(folder, name), "wb") as stream:
+                    stream.write(b"same")
+            system = system_with(state_dir=folder)
+            target, files = "document.pdf.attach", [pdf]
+            settings = {"file": "one.csv", "extra_files": "Q1, Q2.csv"}
+            env = {"workspace": folder}
+            with mock.patch.object(system["runtime"], "session") as session:
+                session.return_value.call.side_effect = attach
+                run = system["pipeline"].run
+                run(target, files, settings, constraints=env)
+                run(target, files, settings, constraints=env)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["_input_names"][1:], ["one.csv", "Q1, Q2.csv"])
+                run(target, files, {**settings, "file": "two.csv"}, constraints=env)
+                self.assertEqual(len(calls), 2)
+                with open(os.path.join(folder, "Q1, Q2.csv"), "wb") as stream:
+                    stream.write(b"changed")
+                run(target, files, settings, constraints=env)
+                self.assertEqual(len(calls), 3)
+                self.assertNotEqual(calls[0]["extra_files"], calls[2]["extra_files"])
+
     def test_pdf_bookmarks_follow_names_per_input_and_in_cache(self):
         pdf = os.path.join(ROOT, "conformance", "fixtures", "document", "sample.pdf")
         calls = []

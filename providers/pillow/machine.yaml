@@ -67,6 +67,7 @@ bindings:
   - design.typeset.text-image@1
   - design.brand.extract-kit@1
   - design.brand.apply-kit@1
+  - material.texture.channel-pack@1
 
 version: 0.3.0
 status: experimental

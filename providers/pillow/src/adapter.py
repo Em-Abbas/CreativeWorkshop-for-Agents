@@ -1136,6 +1136,24 @@ def composite_mask(image, s):
     return rgba
 
 
+def channel_pack(inputs):
+    """Copy one gray map into each channel. Maps are data, so nothing is resized or colour managed."""
+    maps = {}
+    for name in ("red", "green", "blue", "alpha"):
+        if not inputs.get(name):  # only alpha is optional
+            continue
+        image = ImageOps.exif_transpose(_open(inputs[name], require_single_frame=True))
+        if image.mode in ("I", "F"):  # no fixed white point, and Pillow would clip the values
+            raise ValueError(f"the {name} map has 32-bit samples; save it as an 8-bit or 16-bit image first")
+        maps[name] = _to_rgb(_to_8bit(image)).convert("L")
+        if maps[name].size != maps["red"].size:
+            raise ValueError("the {} map is {}x{} but the red map is {}x{}; all maps must be the same size".format(
+                name, *maps[name].size, *maps["red"].size))
+    packed = Image.merge("RGBA" if "alpha" in maps else "RGB", list(maps.values()))
+    packed.info.clear()  # merge copies the red map's profile and transparent colour
+    return packed
+
+
 def _natural_name_key(name):
     parts = re.split(r"([0-9]+)", name)  # every second part is a number
     return ([int(part) if i % 2 else part for i, part in enumerate(parts)], name)
@@ -1587,6 +1605,7 @@ SPECIAL = (
     "design.typeset.text-image",
     "design.brand.extract-kit",
     "design.brand.apply-kit",
+    "material.texture.channel-pack",
 )
 
 
@@ -1616,6 +1635,9 @@ def invoke(params):
 
     if capability == "color.profile.inspect":
         return {"outputs": {"info": inspect_color_profile(params["inputs"]["profile"]["path"], output_dir)}}
+
+    if capability == "material.texture.channel-pack":
+        return {"outputs": {"image": _save(channel_pack(params["inputs"]), output_dir)}}
 
     if capability == "image.compress.web-budget":
         return {"outputs": {"image": compress_web_budget(params["inputs"]["image"], settings, output_dir)}}

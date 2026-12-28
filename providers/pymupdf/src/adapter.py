@@ -1135,7 +1135,7 @@ def extract_attachments(inp, s, out_dir):
             taken[key] = (name, digest)
             files.append({"name": name, "bytes": len(data), "sha256": digest, "description": description,
                           "page": page, "data": data})
-    if not files:
+    if not files and not s.get("allow_empty", False):
         raise ValueError("this PDF has no embedded files to extract")
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for entry in files:

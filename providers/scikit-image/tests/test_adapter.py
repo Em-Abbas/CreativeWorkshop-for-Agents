@@ -344,6 +344,76 @@ class ScikitImageTests(AdapterTestCase):
             self.assertEqual((report["props"]["identical"], report["props"]["ssim"]), (identical, 1.0))
 
 
+class CleanPlateTests(AdapterTestCase):
+    def request(self, paths, **settings):
+        return {"method": "invoke", "params": {
+            "capability": "image.composite.clean-plate@1",
+            "inputs": {port: {"path": path} for port, path in zip(("image", "middle", "last"), paths)},
+            "settings": settings, "output_dir": tempfile.mkdtemp(dir=self.tmp)}}
+
+    def result(self, reply):
+        self.assertNotIn("error", reply, reply)
+        output = reply["result"]["outputs"]["image"]
+        with Image.open(output["path"]) as im:
+            self.assertEqual(im.size, (output["props"]["width"], output["props"]["height"]))
+            return im.copy()
+
+    def test_illustrated_example(self):
+        folder = os.path.join(ROOT, "docs", "guides", "clean-plate")
+        paths = [os.path.join(folder, name + ".png") for name in ("image", "middle", "last")]
+        actual = self.result(self.call(self.request(paths))[0])
+        with Image.open(os.path.join(folder, "output.png")) as expected:
+            self.assertIsNone(ImageChops.difference(actual, expected).getbbox())
+
+    def test_exact_pair_wins_over_nearby_obstruction(self):
+        paths = []
+        background = (100, 64, 28)
+        for i in range(3):
+            frame = Image.new("RGB", (3, 1), background)
+            frame.putpixel((i, 0), (106, 70, 34))
+            paths.append(os.path.join(self.tmp, f"frame{i}.png"))
+            frame.save(paths[-1])
+        for reply in self.call(self.request(paths), self.request(paths, tolerance=0.5)):
+            self.assertEqual(self.result(reply).tobytes(), bytes(background) * 3)
+
+    def test_noise_and_ties(self):
+        paths = []
+        for i, channel in enumerate(("red", "lime", "blue")):
+            frame = Image.new("RGB", (2, 1), channel)
+            frame.putpixel((0, 0), ((80, 84, 220)[i],) * 3)
+            paths.append(os.path.join(self.tmp, channel + ".png"))
+            frame.save(paths[-1])
+        smooth, exact = self.call(self.request(paths), self.request(paths, tolerance=0))
+        self.assertEqual(self.result(smooth).getpixel((0, 0)), (82, 82, 82))
+        result = self.result(exact)
+        self.assertEqual(result.getpixel((0, 0)), (84, 84, 84))
+        self.assertEqual(result.getpixel((1, 0)), (255, 0, 0))
+
+    def test_keeps_profile_and_print_size_across_strips(self):
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        paths = []
+        for i in range(3):
+            frame = Image.new("RGB", (800, 400), (50, 80, 90))
+            frame.paste("red", (i * 200, 310, i * 200 + 180, 390))
+            paths.append(os.path.join(self.tmp, str(i) + ".png"))
+            frame.save(paths[-1], icc_profile=profile, dpi=(240, 300))
+        result = self.result(self.call(self.request(paths))[0])
+        self.assertEqual(result.getextrema(), ((50, 50), (80, 80), (90, 90)))
+        self.assertEqual(result.info["icc_profile"], profile)
+        self.assertEqual(tuple(round(x) for x in result.info["dpi"]), (240, 300))
+
+    def test_invalid_inputs(self):
+        clear = os.path.join(self.tmp, "empty.png")
+        Image.new("RGBA", (2, 4)).save(clear)
+        small = os.path.join(self.tmp, "small.png")
+        Image.new("RGB", (2, 4)).save(small)
+        animated = os.path.join(ROOT, "conformance", "fixtures", "image", "anim.gif")
+        replies = self.call(self.request([IMG, IMG, clear]), self.request([IMG, small, IMG]),
+                            self.request([animated, IMG, IMG]))
+        for reply, message in zip(replies, ("Flatten", "same dimensions", "one still image")):
+            self.assertIn(message, reply["error"]["message"])
+
+
 class MockupTests(AdapterTestCase):
     """Designs with known marks, looked for where they belong on the product."""
     QUAD = [(100, 60), (300, 90), (290, 260), (110, 240)]
@@ -474,6 +544,90 @@ class MockupTests(AdapterTestCase):
                                ([a, (200, 250), b, c, (200, 250), d], "middle points")):
             with self.subTest(points=points):
                 self.assertIn(reason, self.mockup(photo, design, points)["error"]["message"])
+
+
+class ColorMatchTests(AdapterTestCase):
+    """A street at noon, and an evening picture of something else."""
+
+    def setUp(self):
+        super().setUp()
+        self.noon = self.picture("noon.png", (120, 140, 160), (30, 28, 34), (320, 200))
+        self.evening = self.picture("evening.png", (190, 110, 60), (40, 30, 18), (150, 220))
+
+    def picture(self, name, middle, spread, size, mode="RGB", **options):
+        import numpy as np
+        random = np.random.default_rng(len(name))
+        light = random.normal(0, 1, (size[1], size[0], 1)) * 0.8 + random.normal(0, 1, (size[1], size[0], 3)) * 0.6
+        image = Image.fromarray(np.clip(np.array(middle) + light * spread, 0, 255).astype(np.uint8))
+        path = os.path.join(self.tmp, name)
+        image.convert(mode).save(path, **options)
+        return path
+
+    def match(self, path, reference, **settings):
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "image.color.match@1", "settings": settings, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+            "inputs": {"image": {"path": path}, "reference": {"path": reference}}}})[0]
+        return reply["result"]["outputs"]["image"] if "result" in reply else reply["error"]["message"]
+
+    def look(self, path):
+        stat = ImageStat.Stat(Image.open(path).convert("RGB"))
+        return stat.mean + stat.stddev
+
+    def test_both_methods_take_over_colour_and_contrast(self):
+        wanted = self.look(self.evening)
+        self.assertGreater(max(abs(a - b) for a, b in zip(self.look(self.noon), wanted)), 60)
+        for method in ("balanced", "exact"):
+            with self.subTest(method=method):
+                made = self.match(self.noon, self.evening, method=method)
+                self.assertEqual((made["props"]["width"], made["props"]["height"]), (320, 200))
+                self.assertLess(max(abs(a - b) for a, b in zip(self.look(made["path"]), wanted)), 5)
+                self.assertGreater(made["props"]["difference_before"], 20)
+                self.assertLess(made["props"]["difference_after"], 2)
+
+    def test_strength_and_brightness(self):
+        same = self.match(self.noon, self.evening, strength=0)["path"]
+        self.assertLessEqual(max(high for _, high in ImageChops.difference(Image.open(same), Image.open(self.noon)).getextrema()), 1)
+        half = self.look(self.match(self.noon, self.evening, strength=0.5)["path"])
+        self.assertTrue(self.look(self.noon)[0] + 20 < half[0] < self.look(self.evening)[0] - 20)
+        dark = self.picture("dark.png", (60, 30, 15), (12, 9, 6), (100, 100))
+        gray = lambda path: ImageStat.Stat(Image.open(path).convert("L")).mean[0]
+        self.assertLess(gray(self.match(self.noon, dark)["path"]), 60)
+        self.assertAlmostEqual(gray(self.match(self.noon, dark, keep_brightness=True)["path"]), gray(self.noon), delta=8)
+
+    def test_hidden_colours_do_not_sway_the_match(self):
+        cutout = Image.open(self.evening).convert("RGBA")
+        cutout.paste((0, 255, 0, 0), (0, 0, 150, 110))
+        path = os.path.join(self.tmp, "cutout.png")
+        cutout.save(path)
+        made = self.look(self.match(self.noon, path)["path"])
+        self.assertLess(max(abs(a - b) for a, b in zip(made, self.look(self.evening))), 6)
+        swapped = Image.open(self.match(path, self.noon)["path"])
+        self.assertEqual((swapped.mode, swapped.getchannel("A").getextrema()), ("RGBA", (0, 255)))
+        empty = os.path.join(self.tmp, "empty.png")
+        Image.new("RGBA", (20, 20)).save(empty)
+        self.assertIn("completely transparent", self.match(self.noon, empty))
+
+    def test_a_plain_photo_does_not_turn_into_loud_noise(self):
+        plain = self.picture("plain.png", (128, 128, 128), (1.2, 1.2, 1.2), (120, 120))
+        self.assertLess(max(self.look(self.match(plain, self.evening)["path"])[3:]), 12)
+
+    def test_single_pixel_and_single_visible_pixel_are_valid_references(self):
+        dot = os.path.join(self.tmp, "dot.png")
+        Image.new("RGB", (1, 1), (182, 121, 13)).save(dot)
+        cutout = Image.new("RGBA", (7, 5), (21, 13, 216, 0))
+        cutout.putpixel((1, 2), (182, 121, 13, 255))
+        path = os.path.join(self.tmp, "dot-alpha.png")
+        cutout.save(path)
+        for source, reference in [(dot, path), (path, dot), (self.noon, dot), (dot, self.evening)]:
+            with self.subTest(source=source, reference=reference):
+                result = self.match(source, reference)
+                self.assertIsInstance(result, dict)
+                self.assertLess(result["props"]["difference_after"], 1)
+
+    def test_the_colour_profile_stays(self):
+        icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        tagged = self.picture("tagged.png", (120, 140, 160), (30, 28, 34), (60, 40), icc_profile=icc)
+        self.assertEqual(Image.open(self.match(tagged, self.evening)["path"]).info["icc_profile"], icc)
 
 
 if __name__ == "__main__":

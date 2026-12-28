@@ -17,6 +17,7 @@ import unittest
 import wave
 import xml.etree.ElementTree as ET
 import zipfile
+from unittest.mock import patch
 
 import imageio_ffmpeg
 
@@ -4573,6 +4574,423 @@ class AutoClipTests(unittest.TestCase):
             self.assertEqual(reply["error"]["data"]["code"], "video.invalid-range", reply)
         kept = self.edited(self.no_audio, {"remove_silence": False, "aspect_ratio": "9:16"})
         self.assertFalse(self.probe(kept["path"])["has_audio"])
+
+
+class VideoFixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def clip(self, name, *args):
+        path = os.path.join(self.dir, name)
+        subprocess.run([FFMPEG, "-v", "error", "-y", *args, path], check=True)
+        return path
+
+    def pixels(self, path, wide, high, *before):
+        """Every picture of the video as rows of (red, green, blue, alpha)."""
+        data = subprocess.run([FFMPEG, "-v", "error", *before, "-i", path, "-vf", f"scale={wide}:{high}:flags=area,format=rgba",
+                               "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+        size = wide * high * 4
+        return [[tuple(data[at + n:at + n + 4]) for n in range(0, size, 4)] for at in range(0, len(data), size)]
+
+
+class ReverseTests(VideoFixture):
+    """Every picture is one flat shade that grows with time, so the order can be read back."""
+
+    def shades(self, video):
+        return [picture[0][0] for picture in self.pixels(video["path"], 1, 1)]
+
+    def counting(self, sound=True):
+        return self.clip("count.mp4", "-f", "lavfi", "-i", "color=black:s=64x48:d=2:r=10,geq=lum=30+10*N:cb=128:cr=128",
+                         *(["-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)*gte(t\\,1.5):d=2"] if sound else []), "-pix_fmt", "yuv420p")
+
+    def play(self, path, **settings):
+        return adapter.video_timeline_reverse(path, settings, tempfile.mkdtemp(dir=self.dir))["video"]
+
+    def loud(self, path):
+        """Which tenths of a second hold sound."""
+        data = array.array("h", subprocess.run([FFMPEG, "-v", "error", "-i", path, "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+                                               capture_output=True, check=True).stdout)
+        return [n / 8000 for n in range(0, len(data) - 799, 800) if max(map(abs, data[n:n + 800])) > 3000]
+
+    def test_backwards_in_one_piece_and_in_many(self):
+        path = self.counting()
+        forward = self.shades({"path": path})
+        self.assertEqual(len(forward), 20)
+        for budget in (adapter.REVERSE_BYTES, 64 * 48 * 3 // 2 * 8):      # the second one needs three pieces
+            with patch.object(adapter, "REVERSE_BYTES", budget):
+                video = self.play(path)
+            shades = self.shades(video)
+            self.assertEqual(len(shades), 20)
+            self.assertTrue(all(abs(a - b) < 5 for a, b in zip(shades, reversed(forward))), shades)
+            self.assertAlmostEqual(video["props"]["duration"], 2, delta=0.1)
+
+    def test_the_sound_turns_with_the_picture(self):
+        for seconds in (0.35, adapter.REVERSE_AUDIO_SECONDS):
+            with patch.object(adapter, "REVERSE_AUDIO_SECONDS", seconds):
+                loud = self.loud(self.play(self.counting())["path"])
+            self.assertEqual(loud, [0, 0.1, 0.2, 0.3, 0.4])
+
+    def test_boomerang_turns_without_showing_a_picture_twice(self):
+        path = self.counting()
+        forward = self.shades({"path": path})
+        video = self.play(path, mode="boomerang")
+        shades = self.shades(video)
+        self.assertEqual(len(shades), 38)
+        self.assertTrue(all(abs(a - b) < 5 for a, b in zip(shades, forward + forward[-2:0:-1])), shades)
+        self.assertTrue(video["props"]["has_audio"])
+
+    def test_repeat_and_mute(self):
+        video = self.play(self.counting(), mode="boomerang", repeat=3, sound="mute")
+        self.assertEqual(len(self.shades(video)), 114)
+        self.assertFalse(video["props"]["has_audio"])
+
+    def test_a_video_without_sound(self):
+        self.assertFalse(self.play(self.counting(sound=False))["props"]["has_audio"])
+
+
+class Flatten360Tests(VideoFixture):
+    """The scene is red ahead, green to the right, blue behind, yellow to the left, white above and black below."""
+
+    COLORS = {"red": (255, 0, 0), "green": (0, 128, 0), "blue": (0, 0, 255), "yellow": (255, 255, 0),
+              "white": (255, 255, 255), "black": (0, 0, 0)}
+
+    def scene(self):
+        boxes = [("blue", 0, 45), ("yellow", 45, 90), ("red", 135, 90), ("green", 225, 90), ("blue", 315, 45)]
+        draw = ",".join(f"drawbox=x={x}:y=0:w={w}:h=180:c={color}:t=fill" for color, x, w in boxes)
+        return self.clip("scene.mp4", "-f", "lavfi", "-i", f"color=black:s=360x180:d=1:r=10,{draw},"
+                         "drawbox=y=0:h=35:c=white:t=fill,drawbox=y=145:h=35:c=black:t=fill", "-f", "lavfi", "-i", "sine=d=1",
+                         "-pix_fmt", "yuv444p")
+
+    def look(self, **settings):
+        return adapter.video_transform_flatten_360(self.path, {"size": 240, **settings}, tempfile.mkdtemp(dir=self.dir))["video"]
+
+    def seen(self, color):
+        return min(self.COLORS, key=lambda name: sum((a - b) ** 2 for a, b in zip(color, self.COLORS[name])))
+
+    def middle(self, video, picture=0):
+        return self.seen(self.pixels(video["path"], 9, 9)[picture][40])
+
+    def test_the_camera_looks_where_it_is_told(self):
+        self.path = self.scene()
+        for settings, color in (({}, "red"), ({"pan": 90}, "green"), ({"pan": -90}, "yellow"), ({"pan": 180}, "blue"),
+                                ({"tilt": 90}, "white"), ({"tilt": -90}, "black")):
+            with self.subTest(settings):
+                self.assertEqual(self.middle(self.look(**settings)), color)
+
+    def test_turning_during_the_video(self):
+        self.path = self.scene()
+        video = self.look(turn=180)
+        self.assertEqual([self.middle(video, n) for n in (0, 5, -1)], ["red", "green", "blue"])
+        self.assertEqual(os.listdir(os.path.dirname(video["path"])), ["video.mp4"])
+
+    def test_shape_size_and_sound(self):
+        self.path = self.scene()
+        for aspect, size in (("16:9", (240, 134)), ("9:16", (134, 240)), ("1:1", (240, 240))):
+            props = self.look(aspect=aspect)["props"]
+            self.assertEqual((props["width"], props["height"], props["has_audio"]), (*size, True))
+
+    def test_little_planet_has_the_ground_in_the_middle_and_the_sky_around(self):
+        self.path = self.scene()
+        picture = self.pixels(self.look(look="little-planet", view=140, aspect="1:1")["path"], 9, 9)[0]
+        self.assertEqual(self.seen(picture[40]), "black")
+        self.assertNotEqual(self.seen(picture[4]), "black")
+
+    def test_an_ordinary_video_is_refused(self):
+        self.path = self.clip("flat.mp4", "-f", "lavfi", "-i", "color=red:s=320x180:d=0.3", "-pix_fmt", "yuv420p")
+        with self.assertRaisesRegex(adapter.Stop, "twice as wide"):
+            self.look()
+
+
+class FreezeFrameTests(VideoFixture):
+    """Every picture is one flat shade that grows with time, so the hold can be read back."""
+
+    def counting(self):
+        return self.clip("count.mp4", "-f", "lavfi", "-i", "color=black:s=64x48:d=2:r=10,geq=lum=30+10*N:cb=90:cr=160",
+                         "-f", "lavfi", "-i", "sine=f=440:d=2", "-pix_fmt", "yuv420p")
+
+    def freeze(self, path, **settings):
+        return adapter.video_timeline_freeze_frame(path, settings, tempfile.mkdtemp(dir=self.dir))["video"]
+
+    def shades(self, path):
+        return [picture[0][1] for picture in self.pixels(path, 1, 1)]
+
+    def test_the_picture_stands_and_the_video_goes_on_without_a_jump(self):
+        path = self.counting()
+        plain = self.shades(path)
+        self.assertEqual(len(plain), 20)
+        for at, still in ((0.5, 5), (0, 0), (0.1, 1), (-1, 19), (1.95, 19)):
+            with self.subTest(at=at):
+                made = self.freeze(path, at=at, hold=1)
+                shades = self.shades(made["path"])
+                wanted = plain[:still] + [plain[still]] * 11 + plain[still + 1:]
+                self.assertEqual(len(shades), 30)
+                self.assertLessEqual(max(abs(a - b) for a, b in zip(shades, wanted)), 4)
+                self.assertEqual(made["props"]["held_at"], still / 10)
+
+    def test_the_sound_pauses_with_the_picture(self):
+        made = self.freeze(self.counting(), at=0.5, hold=1)
+        data = array.array("h", subprocess.run([FFMPEG, "-v", "error", "-i", made["path"], "-ac", "1", "-ar", "8000",
+                                                "-f", "s16le", "-"], capture_output=True, check=True).stdout)
+        loud = [n / 10 for n in range(len(data) // 800) if max(map(abs, data[n * 800:n * 800 + 800])) > 1500]
+        self.assertAlmostEqual(len(data) / 8000, 3, delta=0.04)
+        self.assertTrue({0.1, 0.3, 1.7, 2.2, 2.9} <= set(loud), loud)
+        self.assertFalse({0.7, 0.9, 1.1, 1.3} & set(loud), loud)
+
+    def test_zoom_and_gray_only_change_the_hold(self):
+        path = self.clip("marks.mp4", "-f", "lavfi", "-i", "color=0x2040c0:s=160x120:d=1:r=10", "-vf",
+                         "drawbox=x=60:y=40:w=40:h=40:color=0xe0a020:t=fill", "-pix_fmt", "yuv420p")
+        made = self.freeze(path, at=0.5, hold=1, zoom=2, gray=True)
+        pictures = self.pixels(made["path"], 16, 12)
+        self.assertEqual(len(pictures), 20)
+
+        def inside(picture):
+            return sum(pixel[0] > 110 for pixel in picture)
+        self.assertGreater(inside(pictures[14]), 2.5 * inside(pictures[5]))
+        self.assertLess(max(max(p[:3]) - min(p[:3]) for p in pictures[10]), 12)
+        self.assertGreater(max(pictures[17][0][:3]) - min(pictures[17][0][:3]), 100)
+
+    def test_a_silent_video_and_a_time_after_the_end(self):
+        path = self.clip("silent.mp4", "-f", "lavfi", "-i", "color=red:s=64x48:d=1:r=10", "-pix_fmt", "yuv420p")
+        self.assertFalse(self.freeze(path)["props"]["has_audio"])
+        with self.assertRaisesRegex(adapter.Stop, "ends at 1.00 s"):
+            self.freeze(path, at=3)
+
+
+class CleanUpTests(VideoFixture):
+
+    def clean(self, path, **settings):
+        return adapter.video_restore_clean_up(path, settings, tempfile.mkdtemp(dir=self.dir))["video"]
+
+    def gray(self, path, wide=160, high=120):
+        data = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                              capture_output=True, check=True).stdout
+        size = wide * high
+        return [data[at:at + size] for at in range(0, len(data), size)]
+
+    def test_grain_goes_and_edges_stay(self):
+        source = "color=0x606060:s=160x120:d=1:r=10,drawbox=x=80:w=80:h=120:color=0xc0c0c0:t=fill"
+        noisy = self.clip("noisy.mp4", "-f", "lavfi", "-i", source + ",noise=alls=16:allf=t+u", "-f", "lavfi", "-i",
+                          "sine=d=1", "-crf", "8", "-pix_fmt", "yuv420p")
+
+        def grain(path):
+            area = [picture[y * 160 + x] for picture in self.gray(path)[5:] for y in range(20, 100) for x in range(10, 60)]
+            middle = sum(area) / len(area)
+            return (sum((v - middle) ** 2 for v in area) / len(area)) ** 0.5
+
+        def step(path):
+            picture = self.gray(path)[-1]
+            return sum(picture[y * 160 + 84] - picture[y * 160 + 75] for y in range(120)) / 120
+        before, light, strong = grain(noisy), grain(self.clean(noisy)["path"]), self.clean(noisy, noise=1)
+        self.assertLess(light, 0.75 * before)
+        self.assertLess(grain(strong["path"]), 0.4 * before)
+        self.assertGreater(step(strong["path"]), 0.85 * step(noisy))
+        self.assertEqual((strong["props"]["width"], strong["props"]["has_audio"]), (160, True))
+
+    def test_comb_lines_are_found_and_removed(self):
+        moving = "color=0x303030:s=160x120:d=1:r=50[b];color=0xe0e0e0:s=30x60:d=1:r=50[w];[b][w]overlay=x=n*2.5:y=30:eval=frame"
+        whole = self.clip("whole.mkv", "-filter_complex", moving + ",format=yuv420p", "-c:v", "ffv1")
+        woven = self.clip("woven.mkv", "-i", whole, "-vf", "interlace=lowpass=off", "-c:v", "ffv1")
+
+        def stripes(path):
+            return sum(abs(2 * p[y * 160 + x] - p[(y - 1) * 160 + x] - p[(y + 1) * 160 + x]) > 150
+                       for p in self.gray(path)[3:-3] for y in range(35, 85) for x in range(160))
+        self.assertGreater(stripes(woven), 500)
+        made = self.clean(woven, noise=0)
+        self.assertTrue(made["props"]["comb_lines_removed"])
+        self.assertLess(stripes(made["path"]), 0.1 * stripes(woven))
+        self.assertEqual(len(self.gray(made["path"])), 25)
+        self.assertAlmostEqual(len(self.gray(self.clean(woven, noise=0, smooth_motion=True)["path"])), 50, delta=1)
+        self.assertFalse(self.clean(whole)["props"]["comb_lines_removed"])
+        with self.assertRaisesRegex(adapter.Stop, "turned off"):
+            self.clean(whole, noise=0)
+
+    def test_flicker_is_evened_out(self):
+        path = self.clip("flicker.mp4", "-f", "lavfi", "-i", "color=gray:s=160x120:d=2:r=10,geq=lum=110+30*mod(N\\,2):cb=128:cr=128",
+                         "-pix_fmt", "yuv420p")
+
+        def jump(path):
+            shades = [sum(picture) / len(picture) for picture in self.gray(path)][5:-5]
+            return max(abs(a - b) for a, b in zip(shades, shades[1:]))
+        self.assertGreater(jump(path), 25)
+        self.assertLess(jump(self.clean(path, noise=0, flicker=True)["path"]), 8)
+
+
+class ChapterTests(VideoFixture):
+
+    def setUp(self):
+        super().setUp()
+        self.video = self.clip("talk.mp4", "-f", "lavfi", "-i", "color=navy:s=64x48:d=45:r=5", "-f", "lavfi", "-i",
+                               "sine=d=45", "-pix_fmt", "yuv420p")
+
+    def add(self, text, path=None, encoding="utf-8"):
+        listing = os.path.join(self.dir, "chapters.txt")
+        with open(listing, "w", encoding=encoding) as f:
+            f.write(text)
+        return adapter.video_timeline_chapters(path or self.video, {}, tempfile.mkdtemp(dir=self.dir), listing)["video"]
+
+    def read(self, path):
+        """[(start, end, title)] as another program finds them in the file."""
+        text = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-f", "ffmetadata", "-"], capture_output=True, check=True
+                              ).stdout.decode("utf-8")
+        found = []
+        for block in text.split("[CHAPTER]")[1:]:
+            values = dict(line.split("=", 1) for line in block.strip().splitlines())
+            top, bottom = map(int, values["TIMEBASE"].split("/"))
+            found.append((int(values["START"]) * top / bottom, int(values["END"]) * top / bottom,
+                          re.sub(r"\\(.)", r"\1", values["title"])))
+        return found
+
+    def test_a_youtube_description_becomes_chapters(self):
+        text = ("My trip, filmed in 4K!\n\n0:00 Intro\n00:12 - Größe = 5; #1\n[0:00:25.5] Straße\n\nMusic: 3 songs\n")
+        for encoding in ("utf-8-sig", "utf-16"):
+            made = self.add(text, encoding=encoding)
+            self.assertEqual(self.read(made["path"]), [(0, 12, "Intro"), (12, 25.5, "Größe = 5; #1"), (25.5, 45, "Straße")])
+        self.assertEqual((made["props"]["chapters"], made["props"]["works_on_youtube"]), (3, True))
+
+    def test_picture_and_sound_are_copied(self):
+        def tracks(path):
+            return subprocess.run([FFMPEG, "-v", "error", "-i", path, "-map", "0:v", "-map", "0:a", "-c", "copy", "-f",
+                                   "streamhash", "-"], capture_output=True, check=True).stdout
+        made = self.add("0:00 One\n0:20 Two\n")
+        self.assertEqual(tracks(made["path"]), tracks(self.video))
+        self.assertFalse(made["props"]["works_on_youtube"])
+        again = self.add("0:00 New\n0:30 List\n", made["path"])        # a second list replaces the first
+        self.assertEqual([title for *_, title in self.read(again["path"])], ["New", "List"])
+
+    def test_a_late_first_chapter_and_other_files(self):
+        late = self.add("0:10 Talk\n0:30 End\n")
+        self.assertEqual(self.read(late["path"])[0], (0, 10, "Start"))
+        self.assertFalse(late["props"]["works_on_youtube"])
+        old = self.clip("old.avi", "-i", self.video, "-c:v", "mpeg4", "-c:a", "mp3")
+        made = self.add("0:00 One\n0:20 Two\n", old)
+        self.assertEqual((made["format"], len(self.read(made["path"]))), ("mkv", 2))
+
+    def test_lists_that_do_not_fit_are_refused(self):
+        for text, why in (("0:60 Bad", "invalid time"), ("1:75:00 Bad", "invalid time"),
+                          ("0:00 A\n0:00.0001 B", "does not start after"), ("just words", "no line that starts with a time"), ("0:20 B\n0:10 A", "does not start after"),
+                          ("0:00 A\n1:30 B", "after the end")):
+            with self.subTest(text=text), self.assertRaisesRegex(adapter.Stop, why):
+                self.add(text)
+
+
+class SlowMotionTests(VideoFixture):
+    """A bright box that moves by the same step in every picture, so its place tells the time."""
+
+    def moving(self, name="move.mp4", rate=10, step=6):
+        return self.clip(name, "-f", "lavfi", "-i", f"color=0x202020:s=160x64:d=2:r={rate}", "-f", "lavfi", "-i",
+                         f"testsrc2=s=32x32:r={rate},trim=end_frame=1,loop=-1:1,trim=duration=2,lutyuv=y=clipval/2+110", "-f", "lavfi", "-i", "sine=f=440:d=2", "-filter_complex",
+                         f"[0][1]overlay=x=4+n*{step}:y=16:eval=frame,format=yuv420p", "-map", "2:a", "-crf", "10")
+
+    def slow(self, path, **settings):
+        return adapter.video_timeline_slow_motion(path, settings, tempfile.mkdtemp(dir=self.dir))["video"]
+
+    def places(self, path):
+        """The middle of the box in every picture."""
+        found = []
+        for picture in self.pixels(path, 160, 1):
+            light = [max(0, pixel[1] - 45) for pixel in picture]
+            found.append(sum(x * v for x, v in enumerate(light)) / max(1, sum(light)))
+        return found
+
+    def test_half_speed_moves_evenly_and_repeating_does_not(self):
+        path = self.moving()
+        smooth, repeat = (self.places(self.slow(path, method=method)["path"]) for method in ("smooth", "repeat"))
+        self.assertEqual((len(smooth), len(repeat)), (40, 40))
+
+        def uneven(places):
+            steps = [b - a for a, b in zip(places[4:32], places[5:33])]
+            return max(steps) - min(steps)
+        self.assertGreater(uneven(repeat), 5)
+        self.assertLess(uneven(smooth), 3)
+        self.assertAlmostEqual(smooth[30] - smooth[10], 60, delta=3)
+
+    def test_length_sound_and_picture_rate(self):
+        path = self.moving()
+        made = self.slow(path, method="blend", speed=0.25, fps=20)
+        self.assertAlmostEqual(made["props"]["duration"], 8, delta=0.15)
+        self.assertEqual((made["props"]["fps"], made["props"]["has_audio"], made["props"]["new_pictures"]), (20, True, True))
+        self.assertFalse(self.slow(path, method="repeat", sound="mute")["props"]["has_audio"])
+
+    def test_a_fast_camera_needs_no_drawn_pictures(self):
+        path = self.moving("fast.mp4", rate=100, step=0.5)
+        made = self.slow(path, speed=0.25, fps=25)
+        self.assertFalse(made["props"]["new_pictures"])
+        places = self.places(made["path"])
+        self.assertEqual(len(places), 200)
+        self.assertAlmostEqual(places[150] - places[50], 50, delta=2)
+
+    def test_a_long_video_is_refused_only_when_it_would_take_hours(self):
+        path = self.clip("long.mp4", "-f", "lavfi", "-i", "color=red:s=32x32:d=70:r=2", "-pix_fmt", "yuv420p")
+        with self.assertRaisesRegex(adapter.Stop, "would last 140 s"):
+            self.slow(path)
+        repeated = self.slow(path, method="repeat")["props"]
+        self.assertAlmostEqual(repeated["duration"], 140, delta=1)
+        self.assertFalse(repeated["new_pictures"])
+        camera = self.slow(path, fps=1)["props"]
+        self.assertAlmostEqual(camera["duration"], 140, delta=1)
+        self.assertFalse(camera["new_pictures"])
+
+
+class GreenScreenTests(VideoFixture):
+    """An orange figure in front of a screen that is a little darker towards the corners."""
+
+    def filmed(self, screen="0x2ca04a", size="320x180"):
+        return self.clip(f"{screen}.mp4", "-f", "lavfi", "-i", f"color={screen}:s={size}:d=1:r=10", "-f", "lavfi", "-i",
+                         "color=0xd9a07a:s=80x120:d=1:r=10", "-f", "lavfi", "-i", "sine=d=1", "-filter_complex",
+                         "[0]vignette=a=0.4[b];[b][1]overlay=x=(W-w)/2:y=H-h", "-map", "2:a", "-pix_fmt", "yuv420p")
+
+    def key(self, path, settings=None, **others):
+        out = tempfile.mkdtemp(dir=self.dir)
+        return adapter.video_composite_green_screen(path, settings or {}, out, **others)["video"]
+
+    def near(self, color, wanted, reach=26):
+        self.assertTrue(all(abs(a - b) <= reach for a, b in zip(color, wanted)), (color, wanted))
+
+    def test_green_and_blue_screens_become_a_new_background(self):
+        scene = self.clip("scene.png", "-f", "lavfi", "-i", "color=0x802060:s=100x100", "-frames:v", "1")
+        for screen in ("0x2ca04a", "0x1030d0"):
+            video = self.key(self.filmed(screen), background=scene)
+            self.assertEqual((video["props"]["width"], video["props"]["height"], video["props"]["has_audio"]), (320, 180, True))
+            self.assertAlmostEqual(video["props"]["duration"], 1, delta=0.15)
+            for picture in self.pixels(video["path"], 16, 9):
+                self.near(picture[0], (0x80, 0x20, 0x60))
+                self.near(picture[15], (0x80, 0x20, 0x60))
+                self.near(picture[5 * 16 + 8], (0xd9, 0xa0, 0x7a))
+
+    def test_without_a_background_it_is_transparent(self):
+        video = self.key(self.filmed())
+        self.assertEqual(video["format"], "webm")
+        picture = self.pixels(video["path"], 16, 9, "-c:v", "libvpx-vp9")[5]
+        self.assertLess(picture[0][3], 12)
+        self.assertGreater(picture[5 * 16 + 8][3], 243)
+
+    def test_a_short_moving_background_starts_again(self):
+        scene = self.clip("scene.mp4", "-f", "lavfi", "-i", "color=0x4040c0:s=64x64:d=0.4:r=25", "-pix_fmt", "yuv420p")
+        video = self.key(self.filmed(), background=scene)
+        self.assertAlmostEqual(video["props"]["duration"], 1, delta=0.15)
+        self.near(self.pixels(video["path"], 16, 9)[-1][0], (0x40, 0x40, 0xc0))
+
+    def test_subsecond_videos_are_detected_and_looped(self):
+        short = self.clip("short.mp4", "-f", "lavfi", "-i", "color=0x2ca04a:s=160x90:d=0.12:r=25")
+        self.assertEqual(len(self.pixels(self.key(short)["path"], 1, 1)), 3)
+        scene = self.clip("tiny.mp4", "-f", "lavfi", "-i", "color=0x4040c0:s=64x64:d=0.12:r=25")
+        frames = self.pixels(self.key(self.filmed(), background=scene)["path"], 16, 9)
+        self.assertEqual(len(frames), 10)
+        self.near(frames[-1][0], (0x40, 0x40, 0xc0))
+
+    def test_a_given_colour_works_in_hd_too(self):
+        scene = self.clip("scene.png", "-f", "lavfi", "-i", "color=0x802060:s=100x100", "-frames:v", "1")
+        video = self.key(self.filmed(size="1280x720"), {"color": "#2ca04a"}, background=scene)
+        self.near(self.pixels(video["path"], 16, 9)[3][0], (0x80, 0x20, 0x60))
+
+    def test_no_screen_and_gray_are_refused(self):
+        plain = self.clip("plain.mp4", "-f", "lavfi", "-i", "color=0xa08070:s=160x90:d=0.5", "-pix_fmt", "yuv420p")
+        with self.assertRaisesRegex(adapter.Stop, "no even green or blue screen"):
+            self.key(plain)
+        with self.assertRaisesRegex(adapter.Stop, "close to gray"):
+            self.key(plain, {"color": "#808080"})
 
 
 if __name__ == "__main__":

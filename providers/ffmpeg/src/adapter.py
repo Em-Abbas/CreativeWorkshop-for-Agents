@@ -157,7 +157,7 @@ def _probe(path, *, exclude_cover_art=False):
         text = "\n".join(line for line in text.splitlines() if "(attached pic)" not in line)
     info = {"duration": 0.0, "width": 0, "height": 0, "sample_rate": 44100, "has_video": False, "has_audio": False,
             "fps": 0.0, "tick_rate": 0.0, "video_codec": None, "pixels": None, "audio_codec": None, "channels": 0, "hdr": False,
-            "wav_codec": "pcm_s16le", "alpha": False, "pixel_aspect": 1.0}
+            "wav_codec": "pcm_s16le", "alpha": False, "bt709": False, "pixel_aspect": 1.0}
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
     if m:
         info["duration"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
@@ -177,6 +177,7 @@ def _probe(path, *, exclude_cover_art=False):
         info["fps"] = float(fps.group(1)) * (1000 if fps.group(2) else 1) if fps else 0.0
         ticks = re.search(r"([\d.]+)(k?) tbr", line)       # the rate frames are timed at, even when most were skipped
         info["tick_rate"] = float(ticks.group(1)) * (1000 if ticks.group(2) else 1) if ticks else 0.0
+        info["bt709"] = "bt709" in line or info["height"] >= 720 and "bt470" not in line and "smpte170m" not in line
         info["hdr"] = bool(re.search(r"arib-std-b67|smpte2084", line))
         colours = re.search(r"([\w-]+)/([\w-]+)/(?:arib-std-b67|smpte2084)", line)
         info["hdr_missing"] = [name for name, value in zip(("colorspace=bt2020nc", "color_primaries=bt2020"),
@@ -219,6 +220,11 @@ def _stretched(info):
 def _shown_width(info):
     """The width that players show, for a picture of the stored height."""
     return round(info["width"] * info["pixel_aspect"]) if _stretched(info) else info["width"]
+
+
+def _playback_rate(info):
+    """Ignore placeholder clocks like 1000 fps in browser recordings."""
+    return next((f for f in (info["tick_rate"], info["fps"]) if 1 <= f <= 120), 30)
 
 
 def _square(info):
@@ -1509,6 +1515,48 @@ def video_frames_thumbnail(inp, s, out_dir):
     return {"image": {"path": out, "format": "png", "props": _png_props(out)}}
 
 
+def _comb_lines(inp):
+    """True when the pictures are woven from two moments, as television and tape recordings are."""
+    log = _run(["-i", inp, "-map", "0:V:0", "-vf", "idet", "-frames:v", "300", "-f", "null", "-"])
+    seen = re.findall(r"Multi frame detection:\s*TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*Progressive:\s*(\d+)", log)
+    if not seen:
+        return False
+    top, bottom, whole = map(int, seen[-1])
+    return top + bottom > whole
+
+
+def video_restore_clean_up(inp, s, out_dir):
+    info = _probe(inp, exclude_cover_art=True)
+    if not info["has_video"]:
+        raise Stop("video.no-picture", "this file has no picture to clean", "choose a video")
+    noise, lines = float(s.get("noise", 0.4)), str(s.get("comb_lines", "auto"))
+    woven = lines == "remove" or lines == "auto" and _comb_lines(inp)
+    steps = []
+    if woven:           # first of all: every other step would smear the two moments together
+        steps.append(f"bwdif=mode={'send_field' if s.get('smooth_motion', False) else 'send_frame'}")
+    if s.get("blocks", False):
+        steps.append("deblock=filter=strong:block=8")
+    if s.get("flicker", False):
+        steps.append("deflicker=size=9:mode=am")
+    if noise:
+        # Brightness carries the detail and colour the ugliest specks, so colour is cleaned harder.
+        steps.append(f"hqdn3d={16 * noise:.2f}:{20 * noise:.2f}:{24 * noise:.2f}:{28 * noise:.2f}")
+    sharpen = float(s.get("sharpen", 0))
+    if sharpen:
+        steps.append(f"unsharp=5:5:{sharpen:.2f}:5:5:0")
+    if not steps:
+        raise Stop("video.nothing-to-do", "every step is turned off and the video has no comb lines",
+                   "raise 'noise', or turn on 'flicker' or 'blocks'")
+    look = _sdr(info) + _square(info)
+    # The clean picture needs a finer encoder setting, or its smooth areas turn into blocks again.
+    out = os.path.join(out_dir, "video.mp4")
+    _run(["-i", inp, "-map", "0:V:0", "-map", "0:a:0?", "-vf", ",".join(steps) + "," + look + "setsar=1",
+          *_video_encode_args("mp4", crf=18), out])
+    made = _video_out(out, "mp4")
+    made["props"]["comb_lines_removed"] = woven
+    return {"video": made}
+
+
 def video_stabilize_deshake(inp, s, out_dir):
     rx, ry = int(s.get("rx", 16)), int(s.get("ry", 16))
     out = os.path.join(out_dir, "video.mp4")
@@ -1694,7 +1742,7 @@ def video_timeline_loop(inp, s, out_dir):
     info = _probe(inp, exclude_cover_art=True)
     if not info["has_video"]:
         raise Stop("video.no-picture", "the file has no picture", "choose a file with a video track")
-    fps = next((f for f in (info["tick_rate"], info["fps"]) if 1 <= f <= 120), 30)
+    fps = _playback_rate(info)
     style = str(s.get("style", "blend"))
     pictures = _small_pictures(inp, fps, color=style == "match")
     frames = len(pictures)
@@ -1781,6 +1829,40 @@ def video_timeline_change_speed(inp, s, out_dir):
     return {"video": _video_out(out, "mp4")}
 
 
+def video_timeline_slow_motion(inp, s, out_dir):
+    info = _probe(inp, exclude_cover_art=True)
+    if not info["has_video"]:
+        raise Stop("video.no-picture", "this file has no picture to slow down", "choose a video")
+    speed, longest = float(s.get("speed", 0.5)), 120
+    source = next((f for f in (info["tick_rate"], info["fps"]) if 1 <= f <= 1000), 30)
+    fps = float(s.get("fps", 0)) or min(source, 60)
+    length = info["duration"] / speed
+    # Cameras that film 120 pictures a second have enough of them: show those before drawing any new ones.
+    enough = source * speed >= fps * 0.99
+    method = "camera" if enough else str(s.get("method", "smooth"))
+    if method == "smooth" and length > longest:
+        raise Stop("video.too-long", f"the result would last {length:.0f} s, and drawing new pictures for more than "
+                   f"{longest} s takes hours", "trim the part to slow down first, or use the blend or repeat method")
+    count = max(1, round(length * fps))
+    # The fine clock matters: on that of the video itself, new pictures land on the wrong moment and movement jerks.
+    # Copies of the last picture give the search something to look ahead to.
+    look = f"fps={source:g}:start_time=0,tpad=stop=3:stop_mode=clone,settb=1/90000,setpts=N/{source:g}/{speed:.6f}/TB"
+    between = {"camera": f"fps={fps:g}", "repeat": f"fps={fps:g}",
+               "blend": f"minterpolate=fps={fps:g}:mi_mode=blend",
+               "smooth": f"minterpolate=fps={fps:g}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"}[method]
+    out, sound = os.path.join(out_dir, "video.mp4"), info["has_audio"] and s.get("sound", "stretch") == "stretch"
+    args = ["-i", inp, "-map", "0:V:0", "-vf", f"{_sdr(info)}{_square(info)}{look},{between},setsar=1,format=yuv420p",
+            "-frames:v", str(count)]
+    if sound:
+        args += ["-map", "0:a:0", "-af", f"{SOUND_FROM_START},{_atempo_chain(speed)},apad,atrim=end={count / fps:.6f}"]
+    else:
+        args += ["-an"]
+    _run([*args, "-r", f"{fps:g}", *_video_encode_args("mp4", crf=20), out])
+    made = _video_out(out, "mp4")
+    made["props"].update(fps=round(fps, 3), new_pictures=method in ("smooth", "blend"))
+    return {"video": made}
+
+
 def _repair_canvas(info, width, height, fit):
     # Work in display coordinates for anamorphic and upright phone footage.
     if fit == "cover":
@@ -1857,6 +1939,64 @@ def video_timeline_cut_out(inp, s, out_dir):
               f"[v0][v1]concat=n=2:v=1:a=0[v]")
         _run(["-i", inp, "-filter_complex", fc, "-map", "[v]"] + _video_encode_args() + [out])
     return {"video": _video_out(out, "mp4")}
+
+
+def video_timeline_freeze_frame(inp, s, out_dir):
+    info = _probe(inp, exclude_cover_art=True)
+    if not info["has_video"]:
+        raise Stop("video.no-picture", "this file has no picture to hold", "choose a video")
+    fps = _playback_rate(info)
+    wide, high = _even(_shown_width(info)), _even(info["height"])
+    look = (f"{_sdr(info)}{_square(info)}scale={wide}:{high}:flags=lanczos,setsar=1,"
+            f"fps={fps:g}:start_time=0,format=yuv420p")
+    count = int(re.findall(r"frame=\s*(\d+)", _run(["-i", inp, "-map", "0:V:0", "-vf", f"fps={fps:g}:start_time=0",
+                                                     "-f", "null", "-"]))[-1])
+    at, held = float(s.get("at", -1)), max(1, round(float(s.get("hold", 2)) * fps))
+    if at >= count / fps:
+        raise Stop("video.past-end", f"the video ends at {count / fps:.2f} s, before {at:g} s",
+                   "choose an earlier time, or -1 for the last picture")
+    # Keep the source frame as well as the requested pause.
+    held += 1
+    still = count - 1 if at < 0 else min(count - 1, math.floor(at * fps + 1e-6))
+    zoom, gray = float(s.get("zoom", 1)), bool(s.get("gray", False))
+    clock = f"setpts=N/{fps:g}/TB"
+    parts = ["still"] + (["before"] if still else []) + (["after"] if still < count - 1 else [])
+    graph = [f"[0:V:0]{look},split={len(parts)}" + "".join(f"[{name}]" for name in parts)]
+    effects = ",format=gray,format=yuv420p" if gray else ""
+    if zoom > 1:
+        # The zoom works on whole pixels, so an enlarged picture keeps it from trembling.
+        big = max(1, min(4, 7680 // max(wide, high)))
+        effects += (f",scale={wide * big}:{high * big}:flags=bicubic,zoompan=z='1+{zoom - 1:.4f}*on/{max(1, held - 1)}':"
+                    f"x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d={held}:s={wide}x{high}:fps={fps:g}")
+    else:
+        effects += f",loop=loop={held - 1}:size=1:start=0"
+    graph.append(f"[still]trim=start_frame={still}:end_frame={still + 1},setpts=PTS-STARTPTS{effects},{clock},"
+                 "setsar=1,format=yuv420p[held]")
+    if still:
+        graph.append(f"[before]trim=end_frame={still},{clock}[first]")
+    if still < count - 1:
+        # The held picture is shown once, not a second time when the video goes on.
+        graph.append(f"[after]trim=start_frame={still + 1},{clock}[last]")
+    order = ("[first]" if still else "") + "[held]" + ("[last]" if still < count - 1 else "")
+    graph.append(f"{order}concat=n={len(parts)}:v=1:a=0,{clock}[p]")
+    sound = info["has_audio"]
+    if sound:
+        # Silence while the picture stands, with short fades so that the sound does not click.
+        cut = (still + 1) / fps
+        more = still < count - 1
+        branches = "asplit=3[a][b][c]" if more else "asplit=2[a][b]"
+        graph.append(f"[0:a:0]{SOUND_FROM_START},apad,atrim=end={count / fps:.6f},{branches}")
+        graph.append(f"[a]atrim=end={cut:.6f},afade=t=out:st={max(0, cut - 0.02):.6f}:d=0.02[one]")
+        graph.append(f"[b]volume=0,apad,atrim=end={(held - 1) / fps:.6f}[quiet]")
+        if more:
+            graph.append(f"[c]atrim=start={cut:.6f},asetpts=PTS-STARTPTS,afade=t=in:d=0.02[two]")
+        graph.append("[one][quiet]" + ("[two]concat=n=3" if more else "concat=n=2") + ":v=0:a=1[q]")
+    out = os.path.join(out_dir, "video.mp4")
+    _run(["-i", inp, "-filter_complex", ";".join(graph), "-map", "[p]", *(["-map", "[q]"] if sound else ["-an"]),
+          "-r", f"{fps:g}", *_video_encode_args("mp4"), out], even_frame=False)
+    made = _video_out(out, "mp4")
+    made["props"]["held_at"] = round(still / fps, 3)
+    return {"video": made}
 
 
 def video_timeline_trim(inp, s, out_dir):
@@ -2210,6 +2350,64 @@ def video_timeline_split_scenes(inp, s, out_dir):
                         "props": {"format": "zip", "count": len(files), "bytes": os.path.getsize(out)}}}
 
 
+CHAPTER_LINE = re.compile(r"^[^\w\d]*((?:\d+:)?\d{1,3}:\d{2}(?:[.,]\d+)?)[\])]?\s*(?:[-\u2013\u2014:|.]\s*)?(.*\S)?\s*$")
+
+
+def _read_chapters(path, length):
+    """[(start, title)] from a list such as "1:30 The city". Other lines, such as a description, are left out."""
+    with open(path, "rb") as f:
+        data = f.read()
+    text = data.decode("utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "replace")
+    chapters = []
+    for line in text.splitlines():
+        found = CHAPTER_LINE.match(line)
+        if found:
+            parts = [float(p) for p in found[1].replace(",", ".").split(":")]
+            if any(p >= 60 for p in parts[1:]) or not math.isfinite(parts[0]):
+                raise Stop("video.chapter-time", f"invalid time {found[1]}", "use minutes:seconds or hours:minutes:seconds")
+            start = round(sum(part * 60 ** i for i, part in enumerate(reversed(parts))), 3)
+            chapters.append((start, found[2] or f"Chapter {len(chapters) + 1}"))
+    if not chapters:
+        raise Stop("video.no-chapters", "the list holds no line that starts with a time",
+                   "write one chapter per line, such as 0:00 Intro and 1:30 The city")
+    for (one, _), (two, title) in zip(chapters, chapters[1:]):
+        if two <= one:
+            raise Stop("video.chapter-order", f"the chapter {title!r} does not start after the one before it",
+                       "put the chapters in order, each with its own time")
+    if chapters[-1][0] >= length:
+        raise Stop("video.past-end", f"the chapter {chapters[-1][1]!r} starts after the end of the video ({length:.1f} s)",
+                   "check that the list belongs to this video")
+    return chapters
+
+
+def video_timeline_chapters(inp, s, out_dir, chapters):
+    info = _probe(inp)
+    if not info["has_video"] and not info["has_audio"]:
+        raise Stop("video.no-tracks", "this file holds neither picture nor sound", "choose a video")
+    listed = _read_chapters(chapters, info["duration"])
+    starts_at_zero = listed[0][0] == 0
+    if not starts_at_zero:  # players need a first chapter even when the supplied list lacks it
+        listed.insert(0, (0.0, "Start"))
+    ext = os.path.splitext(inp)[1].lower().lstrip(".")
+    fmt = ext if ext in ("mp4", "mov", "mkv", "webm", "m4v") else "mkv"       # the others cannot hold chapters
+    out, notes = os.path.join(out_dir, f"video.{fmt}"), os.path.join(out_dir, "chapters.ffmeta")
+    ends = [start for start, _ in listed[1:]] + [info["duration"]]
+    with open(notes, "w", encoding="utf-8", newline="\n") as f:
+        f.write(";FFMETADATA1\n")
+        for (start, title), end in zip(listed, ends):
+            f.write(f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={round(start * 1000)}\nEND={round(end * 1000)}\n"
+                    f"title={re.sub(r'([=;#\\])', r'\\\1', title)}\n")
+    # Picture and sound are copied as they are, so this takes seconds and loses nothing.
+    _run(["-i", inp, "-f", "ffmetadata", "-i", notes, "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-map_metadata", "0",
+          "-map_chapters", "1", "-c", "copy", *(["-movflags", "+faststart"] if fmt in ("mp4", "mov", "m4v") else []), out])
+    os.remove(notes)
+    lengths = [end - start for (start, _), end in zip(listed, ends)]
+    made = _video_out(out, fmt)
+    made["props"].update(chapters=len(listed), titles=[title for _, title in listed],
+                         works_on_youtube=starts_at_zero and len(listed) >= 3 and min(lengths) >= 10)
+    return {"video": made}
+
+
 def video_timeline_split(inp, s, out_dir):
     seg = max(0.5, float(s.get("segment_seconds", 1.0)))
     stage = tempfile.mkdtemp(dir=out_dir)
@@ -2441,7 +2639,7 @@ def video_transition_crossfade(inp, s, out_dir):
     w = max(2, (_shown_width(first) or 320) // 2 * 2)
     h = max(2, (first["height"] or 240) // 2 * 2)
     # a mostly still screen recording averages a few frames a second; its tick rate keeps the next clip smooth
-    fps = next((f for f in (first["tick_rate"], first["fps"]) if 1 <= f <= 120), 30)     # browser recordings claim 1000
+    fps = _playback_rate(first)     # browser recordings claim 1000
     overlap = max(1, round(float(s.get("duration", 1.0)) * fps))        # everything below counts in frames
     lengths = [round(info["duration"] * fps) for info in streams]
     for idx, length in enumerate(lengths):
@@ -2510,6 +2708,214 @@ def video_composite_overlay(inp, s, out_dir):
         args += ["-map", "0:a?"]
     args += _video_encode_args("mp4") + [out]
     _run(args)
+    return {"video": _video_out(out, "mp4")}
+
+
+REVERSE_BYTES = 300_000_000     # reversing holds every picture in memory, so long videos go piece by piece
+
+
+def _reversed_picture(inp, info, folder):
+    """The picture played backwards, as a lossless file next to a lossless copy of it forwards."""
+    fps = _playback_rate(info)
+    width, height = _shown_width(info) or 320, info["height"] or 240
+    frames = max(8, min(600, REVERSE_BYTES // max(1, width * height * 3 // 2)))
+    exact = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p"]
+    look = f"{_sdr(info)}{_square(info)}fps={fps:g}:start_time=0,crop=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"
+    _run(["-i", inp, "-map", "0:V:0", "-vf", look, *exact, "-g", "1", "-f", "segment",
+          "-segment_time", f"{(frames - 0.5) / fps:.6f}", "-reset_timestamps", "1", os.path.join(folder, "a%05d.mkv")],
+         even_frame=False)
+    pieces = sorted(name for name in os.listdir(folder) if re.fullmatch(r"a\d+\.mkv", name))
+    for name in pieces:
+        _run(["-i", os.path.join(folder, name), "-vf", "reverse", *exact, "-g", "1", os.path.join(folder, "r" + name)],
+             even_frame=False)
+    for listing, names in (("forward.txt", pieces), ("backward.txt", ["r" + name for name in reversed(pieces)])):
+        with open(os.path.join(folder, listing), "w", encoding="utf-8") as f:
+            f.writelines(f"file '{name}'\n" for name in names)
+    return fps
+
+
+REVERSE_AUDIO_SECONDS = 30
+
+
+def _reversed_sound(inp, length, folder):
+    """Reverse short PCM segments in reverse order so areverse never buffers a whole recording."""
+    audio = os.path.join(folder, "sound")
+    os.mkdir(audio)
+    _run(["-i", inp, "-map", "0:a:0", "-af", f"{SOUND_FROM_START},apad,atrim=end={length:.6f}",
+          "-c:a", "pcm_f32le", "-f", "segment", "-segment_time", str(REVERSE_AUDIO_SECONDS),
+          "-reset_timestamps", "1", os.path.join(audio, "%08d.wav")])
+    listing = os.path.join(audio, "reverse.txt")
+    pieces = sorted(os.listdir(audio), reverse=True)
+    with open(listing, "w", encoding="ascii") as index:
+        for piece in pieces:
+            path = os.path.join(audio, piece)
+            _run(["-i", path, "-af", "areverse", "-c:a", "pcm_f32le", os.path.join(audio, "r" + piece)])
+            os.remove(path)
+            index.write(f"file 'r{piece}'\n")
+    return listing
+
+
+def video_timeline_reverse(inp, s, out_dir):
+    info = _probe(inp)
+    if not info["has_video"]:
+        raise Stop("video.no-picture", "this file has no picture to play backwards", "choose a video")
+    boomerang, times = str(s.get("mode", "reverse")) == "boomerang", int(s.get("repeat", 1))
+    sound = info["has_audio"] and str(s.get("sound", "reverse")) == "reverse"
+    out = os.path.join(out_dir, "video.mp4")
+    with tempfile.TemporaryDirectory(dir=out_dir) as folder:
+        fps = _reversed_picture(inp, info, folder)
+        order = ["-f", "concat", "-safe", "0", "-i"]
+        args = [*order, os.path.join(folder, "forward.txt"), *order, os.path.join(folder, "backward.txt")]
+        # Both turning points would show twice, so the way back leaves out its first and its last picture.
+        count = int(re.findall(r"frame=\s*(\d+)", _run([*order, os.path.join(folder, "backward.txt"), "-map", "0:v",
+                                                       "-c", "copy", "-f", "null", "-"]))[-1])
+        if boomerang and count < 3:
+            raise Stop("video.too-short", "a boomerang needs at least three pictures", "choose a longer video")
+        length = count / fps
+        if boomerang:
+            graph = [f"[0:v]setpts=N/{fps:g}/TB[go]",
+                     f"[1:v]trim=start_frame=1:end_frame={count - 1},setpts=N/{fps:g}/TB[back]", "[go][back]concat=n=2:v=1[p]"]
+            back = (count - 2) / fps
+        else:
+            graph = [f"[1:v]setpts=N/{fps:g}/TB[p]"]
+        if sound:
+            if boomerang:
+                args += ["-i", inp]
+                graph.append(f"[2:a:0]{SOUND_FROM_START},apad,atrim=end={length:.6f}[s]")
+            args += [*order, _reversed_sound(inp, length, folder)]
+            if boomerang:
+                graph += [f"[3:a]atrim=start={1 / fps:.6f},asetpts=PTS-STARTPTS,atrim=end={back:.6f}[u]",
+                          "[s][u]concat=n=2:v=0:a=1[q]"]
+            else:
+                graph.append("[2:a]asetpts=PTS-STARTPTS[q]")
+        turn = out if times == 1 else os.path.join(folder, "turn.mkv")
+        encode = _video_encode_args("mp4") if times == 1 else ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0",
+                                                                "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le"]
+        _run([*args, "-filter_complex", ";".join(graph), "-map", "[p]", *(["-map", "[q]"] if sound else ["-an"]),
+              "-r", f"{fps:g}", *encode, turn], even_frame=False)
+        if times > 1:
+            _run(["-stream_loop", str(times - 1), "-i", turn, *_video_encode_args("mp4"), out], even_frame=False)
+    return {"video": _video_out(out, "mp4")}
+
+
+def video_transform_flatten_360(inp, s, out_dir):
+    info = _probe(inp)
+    if not info["has_video"]:
+        raise Stop("video.no-picture", "this file has no picture", "choose a 360 video")
+    shape = _shown_width(info) / max(1, info["height"])
+    if abs(shape - 2) > 0.02:
+        raise Stop("video.not-360", f"a full 360 video is exactly twice as wide as it is high, and this one is "
+                   f"{_shown_width(info)}x{info['height']}",
+                   "export it from the camera's app as a 360 (equirectangular) MP4, not as raw camera files")
+    across, up = (int(n) for n in str(s.get("aspect", "16:9")).split(":"))
+    long = int(s.get("size", 1920))
+    wide, high = _even(long * min(1, across / up)), _even(long * min(1, up / across))
+    planet = str(s.get("look", "camera")) == "little-planet"
+    view = float(s.get("view", 90))
+    # The angle counts along the longer side, so an upright video does not zoom in.
+    half = math.tan(math.radians(view / (4 if planet else 2)))
+    angles = [math.degrees(math.atan(half * side / max(wide, high))) * (4 if planet else 2) for side in (wide, high)]
+    pan, pitch, tilt = (float(s.get(name, 0)) for name in ("pan", "tilt", "roll"))
+    if planet:
+        pitch -= 90                 # look straight down: the ground becomes a globe with the sky around it
+    turn = float(s.get("turn", 0))
+
+    def wrapped(angle):
+        return (angle + 180) % 360 - 180
+
+    look = (f"v360=input=equirect:output={'sg' if planet else 'flat'}:h_fov={angles[0]:.4f}:v_fov={angles[1]:.4f}:"
+            f"yaw={wrapped(pan):.4f}:pitch={wrapped(pitch):.4f}:roll={tilt:.4f}:w={wide}:h={high}:interp=lanczos:reset_rot=1")     # each new angle counts from the start, not from the last
+    if turn:
+        fps = _playback_rate(info)
+        steps = max(1, round(info["duration"] * fps))
+        script = os.path.join(out_dir, "turn.cmd")
+        with open(script, "w", encoding="ascii") as f:
+            f.writelines(f"{n / fps:.6f} v360 yaw {wrapped(pan + turn * n / steps):.4f};\n" for n in range(steps + 1))
+        look = f"fps={fps:g}:start_time=0,sendcmd=f=turn.cmd,{look}"
+    out = os.path.join(out_dir, "video.mp4")
+    _run(["-i", os.path.abspath(inp), "-map", "0:V:0", "-map", "0:a:0?", "-vf", f"{_sdr(info)}{look},setsar=1",
+          *_video_encode_args("mp4"), os.path.abspath(out)], cwd=out_dir)
+    if turn:
+        os.remove(script)
+    return {"video": _video_out(out, "mp4")}
+
+
+def _edge_color(inp, look, out_dir):
+    """(y, u, v) of the even green or blue along the top and sides of the picture, or None."""
+    wide, high, seen = 64, 36, []
+    with tempfile.TemporaryDirectory(dir=out_dir) as folder:
+        raw = os.path.join(folder, "edges.yuv")
+        _run(["-i", inp, "-map", "0:V:0", "-vf", f"{look}scale={wide}:{high}:flags=area,format=yuv444p,fps=2:round=up",
+              "-frames:v", "8", "-f", "rawvideo", raw])
+        with open(raw, "rb") as f:
+            data = f.read()
+    size = wide * high
+    for start in range(0, len(data) - 3 * size + 1, 3 * size):
+        for at in range(size):
+            x, y = at % wide, at // wide
+            if y < 3 or x < 3 or x >= wide - 3:
+                seen.append(tuple(data[start + at + plane * size] for plane in range(3)))
+    # Green lies where both colour channels are low, blue where one is high and the other low.
+    screens = ([c for c in seen if c[1] < 118 and c[2] < 112], [c for c in seen if c[1] > 145 and c[2] < 125])
+    screen = max(screens, key=len)
+    if len(screen) < 0.3 * len(seen) or not screen:
+        return None
+    middle = len(screen) // 2
+    return tuple(sorted(c[plane] for c in screen)[middle] for plane in range(3))
+
+
+def _yuv(value, wide_gamut):
+    """A hex colour as the picture stores it. HD video mixes brightness differently from older video."""
+    red, green, blue = (int(_hex(value, "color")[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    kr, kb = (0.2126, 0.0722) if wide_gamut else (0.299, 0.114)
+    y = kr * red + (1 - kr - kb) * green + kb * blue
+    return (round(16 + 219 * y), round(128 + 224 * (blue - y) / (2 - 2 * kb)), round(128 + 224 * (red - y) / (2 - 2 * kr)))
+
+
+def video_composite_green_screen(inp, s, out_dir, background=None):
+    info = _probe(inp)
+    if not info["has_video"]:
+        raise Stop("video.no-picture", "this file has no picture", "choose a video filmed in front of a green or blue screen")
+    look = _sdr(info) + _square(info)
+    color = str(s.get("color", "auto")).strip().lower()
+    if color == "auto":
+        key = _edge_color(inp, look, out_dir)
+        if key is None:
+            raise Stop("video.no-screen", "no even green or blue screen was found along the edges of the picture",
+                       "crop the video to the screen first, or give its colour with 'color', such as #1fae4b")
+    else:
+        key = _yuv(color, info["bt709"] or info["hdr"])
+    strength = math.hypot(key[1] - 128, key[2] - 128) / (255 * math.sqrt(2))     # how far the screen is from gray
+    if strength < 0.04:
+        raise Stop("video.no-screen", "this colour is close to gray, and so are skin and most clothes",
+                   "give the strong colour of the screen, such as #1fae4b")
+    reach = strength * float(s.get("tolerance", 0.5))
+    soft = strength * float(s.get("softness", 0.2))
+    keyed = (f"[0:V:0]{look}format=yuv444p,chromakey=0x{key[0]:02x}{key[1]:02x}{key[2]:02x}:"
+             f"{max(1e-5, reach):.5f}:{soft:.5f}:yuv=1")
+    if s.get("despill", True):
+        keyed += f",despill=type={'blue' if key[1] > 128 else 'green'}"
+    sound = ["-map", "0:a:0"] if info["has_audio"] else ["-an"]
+    if background is None:
+        out = os.path.join(out_dir, "cutout.webm")
+        _run(["-i", inp, "-filter_complex", keyed + "[v]", "-map", "[v]", *sound,
+              *_video_encode_args("webm"), "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", out])
+        return {"video": _video_out(out, "webm")}
+    scene = _probe(background)
+    if not scene["has_video"]:
+        raise Stop("video.no-background", "the background has no picture", "choose a picture or a video")
+    wide, high = _even(_shown_width(info)), _even(info["height"])
+    fps = _playback_rate(info)
+    still = scene["video_codec"] in ("png", "mjpeg", "webp", "bmp", "tiff") and scene["duration"] < 0.1
+    # A short background starts again, and a picture stays, until the main video ends.
+    source = (["-loop", "1", "-framerate", f"{fps:g}"] if still else ["-stream_loop", "-1"]) + ["-i", background]
+    graph = (f"[1:V:0]{_sdr(scene)}{_square(scene)}scale={wide}:{high}:force_original_aspect_ratio=increase:flags=lanczos,"
+             f"crop={wide}:{high},setsar=1,fps={fps:g}:start_time=0,format=yuv420p[scene];"
+             f"{keyed},scale={wide}:{high},setsar=1,fps={fps:g}:start_time=0[person];"
+             "[scene][person]overlay=shortest=1:format=auto,format=yuv420p[v]")
+    out = os.path.join(out_dir, "video.mp4")
+    _run(["-i", inp, *source, "-filter_complex", graph, "-map", "[v]", *sound,
+          *(["-t", f"{info['duration']:.3f}"] if info["duration"] else []), *_video_encode_args("mp4"), out])
     return {"video": _video_out(out, "mp4")}
 
 
@@ -3888,6 +4294,7 @@ HANDLERS = {
     "video.color.spotlight": ("video", video_color_spotlight),
     "video.color.apply-lut": ("video", video_color_apply_lut),
     "video.composite.overlay": ("video", video_composite_overlay),
+    "video.composite.green-screen": ("video", video_composite_green_screen),
     "video.composite.stack": ("video", video_composite_stack),
     "video.composite.text-overlay": ("video", video_composite_text_overlay),
     "video.effects.camera-move": ("video", video_effects_camera_move),
@@ -3898,6 +4305,7 @@ HANDLERS = {
     "video.encode.compress": ("video", video_encode_compress),
     "video.format.convert": ("video", video_format_convert),
     "video.format.to-animation": ("video", video_format_to_animation),
+    "video.restore.clean-up": ("video", video_restore_clean_up),
     "video.frames.assemble": ("frames", video_frames_assemble),
     "video.frames.contact-sheet": ("video", video_frames_contact_sheet),
     "video.frames.extract": ("video", video_frames_extract),
@@ -3912,15 +4320,20 @@ HANDLERS = {
     "video.timeline.apply-edit-blueprint": ("video", video_timeline_apply_edit_blueprint),
     "video.timeline.auto-clip": ("video", video_timeline_auto_clip),
     "video.timeline.change-speed": ("video", video_timeline_change_speed),
+    "video.timeline.chapters": ("video", video_timeline_chapters),
     "video.timeline.speed-ramp": ("video", video_timeline_speed_ramp),
     "video.timeline.concat": ("video", video_timeline_concat),
     "video.timeline.loop": ("video", video_timeline_loop),
+    "video.timeline.reverse": ("video", video_timeline_reverse),
     "video.timeline.replace-range": ("video", video_timeline_replace_range),
+    "video.timeline.slow-motion": ("video", video_timeline_slow_motion),
     "video.timeline.cut-out": ("video", video_timeline_cut_out),
+    "video.timeline.freeze-frame": ("video", video_timeline_freeze_frame),
     "video.timeline.split-scenes": ("video", video_timeline_split_scenes),
     "video.timeline.split": ("video", video_timeline_split),
     "video.timeline.trim": ("video", video_timeline_trim),
     "video.transform.crop": ("video", video_transform_crop),
+    "video.transform.flatten-360": ("video", video_transform_flatten_360),
     "video.transform.reframe": ("video", video_transform_reframe),
     "video.transform.rotate": ("video", video_transform_rotate),
     "video.transform.scale": ("video", video_transform_scale),
