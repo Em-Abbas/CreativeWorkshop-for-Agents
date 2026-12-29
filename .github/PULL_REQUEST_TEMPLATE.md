@@ -1,3 +1,7 @@
+<!-- Keep related changes together. On busy days, 5–10 focused PRs is a guideline.
+Include test results or a reproducible example. For recipes, show how to check the output.
+https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/CONTRIBUTING.md#pull-request-guidelines -->
+
 ## What this adds
 
 <!-- One or two sentences. Which utility, tool, recipe or fix? -->
