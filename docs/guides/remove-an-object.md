@@ -12,14 +12,21 @@ bin/cw run image.restore.remove-object product.png --mask_path mask.png -o produ
 
 On Windows use `bin\cw.cmd`. `--box` gives two opposite corners of a box around what to erase, as shares
 of the picture from 0 to 1 or in pixels; separate several boxes with `;`. For an exact shape, give
-`--mask_path`: a picture of the same size, white where to erase and black elsewhere. `image.segment.subject`
+`--mask_path`: a picture of the same size, white where to erase and black elsewhere. A transparent pixel in
+the mask counts as black, whatever its colour, and white in a 16-bit mask is 65535. `image.segment.subject`
 makes one for the main subject of a photo. `--margin` grows the mark by a share of the longer side of the
 picture (0.005 by default); raise it if an outline or a soft shadow is left behind.
 
-Every pixel outside the mark is kept exactly as it was. Transparency, gray and 16-bit gray pictures, the
-colour profile and the camera orientation are kept too. A JPEG comes back as a PNG, because saving it as a
-JPEG again would recompress the whole picture; convert it afterwards with `image.format.convert` if you
-need a JPEG. A CMYK picture comes back as a TIFF.
+Every pixel outside the mark is kept exactly as it was, sample for sample: the picture comes back in its own
+kind of pixels (black-and-white, gray, palette, RGB, 16-bit, 32-bit, floating point, CMYK or Lab), with its
+transparency, palette, transparent colour, colour profile and camera orientation. Inside the mark only what
+can be seen is filled: transparency stays as it was, and a filled pixel never takes the picture's transparent
+colour. Before the file is handed back it is read again and compared with what was meant to be saved; a picture
+that cannot be saved that way is refused, as are kinds of pixels that could not be put back unchanged, such as
+a black-and-white picture with a transparent colour. A JPEG comes back as a PNG, because saving it as a JPEG
+again would recompress the whole picture; convert it afterwards with `image.format.convert` if you need a JPEG.
+32-bit, floating-point, CMYK and Lab pictures come back as TIFF, and other files that their own type cannot
+hold exactly come back as PNG.
 
 The model is LaMa (big-lama, Apache-2.0), made for filling large holes, and it continues patterns such as
 stripes, tiles, fences and horizons through the gap. The file is the generator of LaMa's own big-lama release,

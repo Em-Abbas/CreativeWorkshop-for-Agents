@@ -164,7 +164,17 @@ def _mask_file(path, size):
     if mask.size != size:
         raise Refusal(f"the mask is {mask.width}x{mask.height} but the picture is {size[0]}x{size[1]}",
                       "make the mask the same size as the picture, white where to erase and black elsewhere")
-    return np.asarray(mask.convert("L")) >= 128
+    if mask.mode in DEEP or mask.mode == "F":   # white is the top of the mask's own range, not 255
+        samples = np.asarray(mask, dtype=np.float64)
+        white = np.nan_to_num(samples / (1 if mask.mode == "F" else 65535))
+        if mask.info.get("transparency") is not None:
+            white[samples == mask.info["transparency"]] = 0
+    elif mask.has_transparency_data:   # a pixel nobody can see is not marked, whatever its colour
+        rgba = np.asarray(mask.convert("RGBA"), dtype=np.float64) / 255
+        white = rgba[..., :3] @ [0.299, 0.587, 0.114] * rgba[..., 3]
+    else:
+        white = np.asarray(mask.convert("L"), dtype=np.float64) / 255
+    return white >= 0.5
 
 
 def _grow(hole, radius):
@@ -254,6 +264,128 @@ def _fill(rgb, hole):
     return out, len(crops)
 
 
+# Kinds of picture remove_object gives back in their own kind of samples; the last three are filled in RGB
+KEPT = ("1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I;16L", "I;16B", "I", "F", "CMYK", "LAB", "YCbCr")
+CONVERTED = ("CMYK", "LAB", "YCbCr")
+
+
+def _scale(image):
+    """For 32-bit and float pictures, the lowest finite sample and the span up to the highest."""
+    values = np.asarray(image, dtype=np.float64)
+    finite = values[np.isfinite(values)]
+    return (float(finite.min()), float(finite.max() - finite.min())) if finite.size else (0.0, 0.0)
+
+
+def _colour(image, scale):
+    """What LaMa sees, height x width x 3 floats from 0 to 1, from any kind of picture in KEPT."""
+    if image.mode in ("I", "F") or image.mode.startswith("I;16"):
+        low, span = scale if image.mode in ("I", "F") else (0.0, 65535.0)
+        with np.errstate(invalid="ignore"):
+            gray = (np.asarray(image, dtype=np.float64) - low) / span if span > 0 else np.zeros(image.size[::-1])
+        return np.repeat(np.nan_to_num(np.clip(gray, 0, 1)).astype(np.float32)[..., None], 3, axis=2)
+    return np.asarray(image.convert("RGB"), dtype=np.float32) / 255
+
+
+def _palette_fill(image, filled, marked):
+    """Each filled pixel of a palette picture becomes the nearest colour of its own palette that is not see-through."""
+    palette = np.asarray(image.getpalette("RGB"), dtype=np.float32).reshape(-1, 3)
+    alpha = np.full(len(palette), 255)
+    key = image.info.get("transparency")
+    if isinstance(key, int) and key < len(palette):
+        alpha[key] = 0
+    elif isinstance(key, bytes):
+        alpha[:len(key)] = list(key[:len(palette)])
+    choices = np.nonzero(alpha == 255)[0]
+    if not choices.size:
+        choices = np.arange(len(palette))
+    wanted, index = filled[marked] * 255, np.empty(int(marked.sum()), dtype=np.uint8)
+    for start in range(0, len(wanted), 65536):   # in parts, so a large mark needs little memory
+        part = wanted[start:start + 65536]
+        distance = ((part[:, None, :] - palette[choices][None]) ** 2).sum(axis=2)
+        index[start:start + 65536] = choices[distance.argmin(axis=1)]
+    fill = np.zeros(marked.shape, dtype=np.uint8)
+    fill[marked] = index
+    return fill, alpha
+
+
+def _put_back(image, filled, hole, scale):
+    """The picture with only its marked pixels replaced, written in its own kind of samples: the same bit depth,
+    palette and transparency, and every other sample exactly as it was."""
+    mode, samples = image.mode, np.asarray(image)
+    marked, key, gray = hole.copy(), image.info.get("transparency"), filled.mean(axis=2)
+    if mode in CONVERTED:
+        fill = np.asarray(Image.fromarray(np.round(np.clip(filled, 0, 1) * 255).astype(np.uint8), "RGB").convert(mode))
+    elif mode == "1":
+        fill = gray >= 0.5
+    elif mode == "P":
+        fill, alpha = _palette_fill(image, filled, marked)
+        marked &= alpha[samples] == 255   # a see-through pixel stays see-through, as transparency does elsewhere
+    elif mode in ("L", "LA"):
+        fill = np.round(np.clip(gray, 0, 1) * 255).astype(np.uint8)
+    elif mode in ("RGB", "RGBA"):
+        fill = np.round(np.clip(filled, 0, 1) * 255).astype(np.uint8)
+    elif mode in ("I", "F"):
+        low, span = scale
+        fill = low + np.clip(gray, 0, 1).astype(np.float64) * span
+        fill = np.round(fill).astype(samples.dtype) if mode == "I" else fill.astype(samples.dtype)
+    else:   # I;16
+        fill = np.round(np.clip(gray, 0, 1) * 65535).astype(samples.dtype)
+    if key is not None and mode != "P":   # a transparent colour: what was see-through stays so, and no fill becomes it
+        key = np.asarray(key)
+        marked &= ~np.all(samples == key, axis=-1) if samples.ndim == 3 else samples != key
+        clash = np.all(fill == key, axis=-1) if fill.ndim == 3 else fill == key
+        if clash.any():
+            nudged = fill[..., 0] if fill.ndim == 3 else fill
+            first = int(key.flat[0])
+            nudged[clash] = first - 1 if first > 0 else first + 1
+    out = samples.copy()
+    if mode in ("LA", "RGBA"):   # the colour channels only; transparency is never filled
+        out[..., :-1][marked] = fill[marked].reshape(int(marked.sum()), -1)
+    else:
+        out[marked] = fill[marked]
+    picture = image.copy()
+    picture.frombytes(np.packbits(out, axis=1).tobytes() if mode == "1" else np.ascontiguousarray(out).tobytes())
+    if not np.array_equal(np.asarray(picture)[~hole], samples[~hole], equal_nan=mode == "F"):
+        raise RuntimeError(f"a {mode} picture did not keep its pixels outside the mark")
+    return picture
+
+
+def _same(path, picture):
+    """Whether the saved file reads back as exactly this picture: samples, kind, palette and transparent colour."""
+    deep = lambda mode: "I;16" if mode.startswith("I;16") else mode
+    try:
+        with Image.open(path) as saved:
+            saved.load()
+            return (saved.size == picture.size and deep(saved.mode) == deep(picture.mode)
+                    and np.array_equal(np.asarray(saved), np.asarray(picture), equal_nan=picture.mode == "F")
+                    and saved.info.get("transparency") == picture.info.get("transparency")
+                    and (picture.mode != "P" or saved.getpalette() == picture.getpalette()))
+    except (OSError, ValueError):
+        return False
+
+
+def _save(picture, kind, icc, exif, folder):
+    """Saves in the picture's own file type if that holds it exactly, otherwise as PNG, then TIFF; reads each back."""
+    for kind in dict.fromkeys((kind, "PNG", "TIFF")):
+        extra = {"lossless": True, "exact": True} if kind == "WEBP" else {}   # exact: colour under transparency too
+        if icc:
+            extra["icc_profile"] = icc
+        if exif and kind in ("PNG", "WEBP", "TIFF"):
+            extra["exif"] = exif
+        path = os.path.join(folder, f"erased.{SAVE[kind]}")
+        try:
+            picture.save(path, format=kind, **extra)
+        except (OSError, ValueError, KeyError):
+            pass
+        else:
+            if _same(path, picture):
+                return path, kind
+        if os.path.exists(path):
+            os.remove(path)
+    raise Refusal(f"a {picture.mode} picture cannot be saved so that every pixel outside the mark reads back unchanged",
+                  "convert it to an 8- or 16-bit RGB or gray picture first")
+
+
 def upscale(params):
     settings = params.get("settings") or {}
     scale = int(settings.get("scale", 4))
@@ -311,6 +443,9 @@ def remove_object(params):
         if frames > 1:
             raise Refusal(f"this is an animation with {frames} frames, and only a still picture can be edited here",
                           "take the frames out with image.animated.extract-frames and erase from those")
+        if image.mode not in KEPT or (image.mode == "1" and "transparency" in image.info):
+            raise Refusal(f"a {image.mode} picture cannot be given back with every pixel outside the mark unchanged",
+                          "convert it to an 8- or 16-bit RGB or gray picture first")
         width, height = image.size
         if max(width, height) > MAX_SIDE or width * height > MAX_PIXELS:
             raise Refusal(f"{width}x{height} is larger than the {MAX_SIDE} pixels a side and "
@@ -336,32 +471,17 @@ def remove_object(params):
         raise Refusal("the whole picture is marked, so nothing is left to fill the gap from",
                       "mark only what to erase, with a smaller box or margin")
 
-    if image.mode == "CMYK":   # fill in RGB, then put only the filled pixels back into the CMYK picture
-        colour, alpha, mode = _layers(image.convert("RGB"))
-        filled, areas = _fill(colour, hole)
-        picture = image.copy()
-        picture.paste(_assemble(filled, None, "RGB").convert("CMYK"), (0, 0), Image.fromarray(hole.astype(np.uint8) * 255))
-    else:
-        colour, alpha, mode = _layers(image)
-        filled, areas = _fill(colour, hole)
-        picture = _assemble(filled, alpha, mode)
-
-    kind = kind if kind in SAVE and kind != "JPEG" else "PNG"   # PNG instead of JPEG: nothing outside is compressed again
-    if picture.mode == "CMYK":
+    scale = _scale(image) if image.mode in ("I", "F") else None
+    filled, areas = _fill(_colour(image, scale), hole)
+    picture = _put_back(image, filled, hole, scale)
+    if picture.mode in CONVERTED or picture.mode in ("I", "F"):
         kind = "TIFF"
-    if picture.mode == "I;16" and kind not in ("PNG", "TIFF"):
+    elif kind not in SAVE or kind == "JPEG":   # PNG instead of JPEG: nothing outside is compressed again
         kind = "PNG"
-    extra = {"lossless": True} if kind == "WEBP" else {}
-    if icc:
-        extra["icc_profile"] = icc
-    if exif and kind in ("PNG", "WEBP", "TIFF"):
-        extra["exif"] = exif
-    out = os.path.join(params["output_dir"], f"erased.{SAVE[kind]}")
-    picture.save(out, format=kind, **extra)
+    out, kind = _save(picture, kind, icc, exif, params["output_dir"])
     return {"outputs": {"image": {"path": out, "format": SAVE[kind],
                                   "props": {"width": picture.width, "height": picture.height, "mode": picture.mode,
                                             "erased": round(marked / hole.size, 4), "areas": areas}}}}
-
 
 HANDLERS = {"image.enhance.upscale@1": upscale, "image.restore.remove-object@1": remove_object}
 

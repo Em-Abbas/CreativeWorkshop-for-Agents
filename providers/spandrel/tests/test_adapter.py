@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -277,6 +278,124 @@ class SpandrelTests(unittest.TestCase):
             self.assertIn(words, error["message"])
             self.assertTrue(error["fix"])
         self.assertEqual(self.erase(path, box="half")["error"]["data"]["code"], "provider.failed")
+
+
+    # What stays as it was: these replace the model, so they check only how a picture is read, put back and saved
+
+    def put_back(self, path, fill, **settings):
+        """Runs remove_object in this process with LaMa replaced by fill(rgb, hole), which like LaMa changes only the
+        marked pixels; returns the file as read back."""
+        settings = {"box": "10,8 30,24", "margin": 0, **settings}
+        with mock.patch.object(adapter, "_fill", lambda rgb, hole: (fill(rgb, hole), 1)):
+            result = adapter.remove_object({"settings": settings, "inputs": {"image": {"path": path}},
+                                            "output_dir": tempfile.mkdtemp(dir=self.tmp)})["outputs"]["image"]
+        with Image.open(result["path"]) as picture:
+            picture.load()
+        return picture, result
+
+    def box_hole(self):
+        hole = np.zeros((32, 40), dtype=bool)
+        hole[8:24, 10:30] = True
+        return hole
+
+    def test_every_kind_of_picture_keeps_its_own_samples_outside_the_mark(self):
+        rng = np.random.default_rng(7)
+        gray, rgb = rng.integers(0, 256, (32, 40), dtype=np.uint8), rng.integers(0, 256, (32, 40, 3), dtype=np.uint8)
+        rgba = np.concatenate([rgb, rng.integers(0, 2, (32, 40, 1), dtype=np.uint8) * 255], axis=2)
+        deep = rng.integers(0, 65536, (32, 40)).astype(np.uint16)
+        deep[0, 1] = 12345
+        floats = rng.normal(0, 3, (32, 40)).astype(np.float32)
+        floats[0, 0], floats[0, 2] = 0.7, np.nan
+        palette = Image.fromarray(gray // 16)
+        palette.putpalette([v for v in range(0, 256, 16) for _ in range(3)])   # 16 greys
+        pictures = {
+            "bits.png": (Image.fromarray(gray > 128), {}),
+            "gray.png": (Image.fromarray(gray), {"transparency": int(gray[0, 0])}),
+            "gray-alpha.png": (Image.fromarray(np.stack([gray, 255 - gray], axis=2)), {}),
+            "palette.png": (palette, {"transparency": 3}),
+            "palette.gif": (palette, {"transparency": 3}),
+            "colour.bmp": (Image.fromarray(rgb), {}),
+            "colour.png": (Image.fromarray(rgb), {"transparency": tuple(int(v) for v in rgb[0, 0])}),
+            "alpha.webp": (Image.fromarray(rgba), {"lossless": True, "exact": True}),
+            "alpha.tiff": (Image.fromarray(rgba), {}),
+            "deep.png": (Image.fromarray(deep), {"transparency": int(deep[0, 0])}),
+            "deep.tiff": (Image.fromarray(deep), {}),
+            "whole.tiff": (Image.fromarray(rng.integers(-100000, 100000, (32, 40)).astype(np.int32)), {}),
+            "float.tiff": (Image.fromarray(floats), {}),
+            "print.tiff": (Image.frombytes("CMYK", (40, 32), rgba.tobytes()), {}),
+            "print.jpg": (Image.frombytes("CMYK", (40, 32), rgba.tobytes()), {"quality": 90}),
+            "lab.tiff": (Image.frombytes("LAB", (40, 32), rgb.tobytes()), {}),
+            "photo.jpg": (Image.fromarray(rgb), {"quality": 90}),
+        }
+        outside = ~self.box_hole()
+        for name, (image, options) in pictures.items():
+            with self.subTest(name):
+                with Image.open(self.save(name, image, **options)) as original:
+                    original.load()
+                for fill in (lambda rgb, hole: rgb.copy(),
+                             lambda rgb, hole: np.where(hole[..., None], np.float32(0.5), rgb)):
+                    picture, result = self.put_back(original.filename, fill)
+                    self.assertEqual((picture.mode, picture.size), (original.mode, original.size))
+                    self.assertEqual(picture.info.get("transparency"), original.info.get("transparency"))
+                    self.assertTrue(np.array_equal(np.asarray(picture)[outside], np.asarray(original)[outside],
+                                                   equal_nan=original.mode == "F"))
+                    if original.mode == "P":
+                        self.assertEqual(picture.getpalette(), original.getpalette())
+                    if name == "photo.jpg":
+                        self.assertEqual(result["format"], "png")   # decoded once, never compressed again
+
+    def test_the_fill_is_written_in_the_picture_own_scale_and_keeps_what_was_see_through(self):
+        hole = self.box_hole()
+        def grey(rgb, hole):   # mid-grey in the mark only, as LaMa changes only the marked pixels
+            return np.where(hole[..., None], np.float32(0.5), rgb)
+        deep = np.full((32, 40), 1000, dtype=np.uint16)
+        deep[10, 12] = 32768                     # transparent, inside the mark
+        picture, _ = self.put_back(self.save("key.png", Image.fromarray(deep), transparency=32768), grey)
+        out = np.asarray(picture)
+        self.assertEqual(out[10, 12], 32768)     # still transparent
+        inside = hole.copy()
+        inside[10, 12] = False
+        self.assertTrue(np.all(out[inside] == 32767))   # mid-grey, moved one step so that it does not turn transparent
+        floats = np.linspace(-2, 6, 32 * 40, dtype=np.float32).reshape(32, 40)
+        picture, _ = self.put_back(self.save("range.tiff", Image.fromarray(floats)), grey)
+        self.assertTrue(np.allclose(np.asarray(picture)[hole], 2.0))   # halfway between its own -2 and 6
+        indexes = np.zeros((32, 40), dtype=np.uint8)
+        indexes[10, 12] = 3
+        palette = Image.fromarray(indexes)
+        palette.putpalette([v for v in range(0, 256, 16) for _ in range(3)])   # 16 greys
+        picture, _ = self.put_back(self.save("indexed.png", palette, transparency=3), grey)
+        out = np.asarray(picture)
+        self.assertEqual(out[10, 12], 3)
+        self.assertTrue(np.all(out[inside] == 8))   # 128, the palette's own grey nearest the fill
+        alpha = np.dstack([np.zeros((32, 40, 3), np.uint8), np.tile(np.arange(40, dtype=np.uint8) * 6, (32, 1))])
+        picture, _ = self.put_back(self.save("fade.png", Image.fromarray(alpha)), grey)
+        self.assertTrue(np.array_equal(np.asarray(picture)[..., 3], alpha[..., 3]))
+
+    def test_a_mask_marks_only_what_can_be_seen_and_reads_16_bit_white(self):
+        flat = self.save("flat.png", Image.new("RGB", (40, 32), (0, 0, 255)))
+        mask = np.zeros((32, 40, 4), dtype=np.uint8)
+        mask[8:24, 4:16] = (255, 255, 255, 255)   # white: erase
+        mask[8:24, 24:36] = (255, 255, 255, 0)    # white, but transparent: nothing to see, so nothing to erase
+        picture, _ = self.put_back(flat, lambda rgb, hole: np.where(hole[..., None], 1.0, rgb),
+                                   mask_path=self.save("see-through.png", Image.fromarray(mask)))
+        changed = np.any(np.asarray(picture) != (0, 0, 255), axis=2)
+        self.assertTrue(np.array_equal(changed, mask[..., 3] == 255))
+        deep = np.full((32, 40), 1000, dtype=np.uint16)   # dark in a 16-bit mask, though over 255
+        deep[8:24, 4:16] = 65535
+        picture, _ = self.put_back(flat, lambda rgb, hole: np.where(hole[..., None], 1.0, rgb),
+                                   mask_path=self.save("deep-mask.png", Image.fromarray(deep)))
+        self.assertTrue(np.array_equal(np.any(np.asarray(picture) != (0, 0, 255), axis=2), deep == 65535))
+
+    def test_refuses_a_picture_it_cannot_give_back_unchanged(self):
+        bits = self.save("bits-key.png", Image.fromarray(np.zeros((32, 40), dtype=bool)), transparency=0)
+        error = self.erase(bits, box="10,8 30,24")["error"]["data"]
+        self.assertEqual(error["code"], "input.unsupported")
+        self.assertIn("unchanged", error["message"])
+        path = self.save("plain-colour.png", Image.fromarray(self.stripes(40)[:32]))
+        unreadable = mock.patch.object(adapter, "_same", lambda path, picture: False)
+        with unreadable, self.assertRaises(adapter.Refusal) as caught:
+            self.put_back(path, lambda rgb, hole: rgb.copy())
+        self.assertIn("reads back unchanged", str(caught.exception))
 
 
 if __name__ == "__main__":
