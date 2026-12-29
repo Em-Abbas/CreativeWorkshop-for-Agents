@@ -13,8 +13,11 @@ is. `--quality fast` (the default) uses realesr-general-x4v3, the small model th
 video. `--quality best` uses Real-ESRGAN x4plus, the model of [Upscale a picture](upscale-a-picture.md), for
 finer detail at about 15 times the time. Both work at 4x; for 2x and 3x each frame is then resized down.
 
-The result is an MP4 (H.264) with the same sound, length and frame rate. A phone video stored sideways comes
-out upright, and stretched pixels become square. Transparency is not kept.
+The result is an MP4 (H.264) with the same sound, length and frame rate. Frame rates of up to 240 frames a
+second are kept as they are, frame for frame, with every frame at its own time; a faster video is refused before
+any work starts, so lower it first with `video.encode.change-frame-rate`. A video whose frame rate changes as it
+plays comes out at a steady rate and the same length, each frame within one frame of its time. A phone video
+stored sideways comes out upright, and stretched pixels become square. Transparency is not kept.
 
 ## How long it takes
 
@@ -22,8 +25,9 @@ Every frame goes through the model on the CPU. On four CPU threads with `fast`, 
 2 seconds and a 640x360 frame about 4, whatever the scale, so a 10-second 480x270 clip at 30 frames a second
 takes about 10 minutes. Upscale only the part you need: trim it first with `video.timeline.trim`.
 
-Videos of up to 5 minutes are accepted, with results of up to 4096 pixels a side (4K). Longer or bigger ones
-are refused with a message that says what to do. The same video always gives the same file.
+Videos of up to 5 minutes and 18,000 frames (5 minutes at 60 frames a second) are accepted, so a video at
+120 frames a second can be up to 2 minutes 30 seconds long, with results of up to 4096 pixels a side (4K). Longer
+or bigger ones are refused, before any frame is upscaled, with a message that says what to do. The same video always gives the same file.
 
 ## What to expect
 

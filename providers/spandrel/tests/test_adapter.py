@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -217,6 +218,73 @@ class SpandrelTests(unittest.TestCase):
             with open(self.upscale_video(CLIP, scale=2)["result"]["outputs"]["video"]["path"], "rb") as f:
                 files.append(f.read())
         self.assertEqual(files[0], files[1])
+
+    def flash_and_beep(self, name, rate, seconds=1.0):
+        """A dark clip at `rate` frames a second whose middle frame is white, and a tone that starts at that moment."""
+        middle = round(rate * seconds / 2)
+        return self.make_video(
+            name, "-f", "lavfi", "-i", f"color=c=black:s=64x48:r={rate}:d={seconds}",
+            "-f", "lavfi", "-i", f"aevalsrc='if(gte(t,{middle / rate}),0.8*sin(2*PI*1000*t),0)':s=48000:d={seconds}",
+            "-vf", f"drawbox=c=white:t=fill:enable='eq(n,{middle})'", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-shortest"), middle
+
+    def sound_starts(self, path):
+        raw = subprocess.run([video.ffmpeg(), "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "48000",
+                              "-f", "f32le", "-"], capture_output=True, check=True).stdout
+        return np.argmax(np.abs(np.frombuffer(raw, np.float32)) > 0.2) / 48000
+
+    def test_a_high_frame_rate_video_keeps_every_frame_in_time_with_its_sound(self):
+        # 120 frames a second, through the whole utility: every frame stays, and the white frame and the tone that
+        # start together in the original still start together, at the same moment, in the result.
+        path, middle = self.flash_and_beep("fast.mp4", 120)
+        result = self.upscale_video(path, scale=2)["result"]["outputs"]["video"]
+        props = result["props"]
+        timing = (props["frames"], props["fps"], props["duration"], props["has_audio"])
+        self.assertEqual(timing, (120, 120.0, 1.0, True))
+        clip, frames = self.frames(result["path"])
+        self.assertEqual((clip.rate, len(frames)), ("120/1", 120))
+        self.assertAlmostEqual(clip.seconds, 1.0, delta=0.03)
+        brightness = frames.reshape(len(frames), -1).mean(axis=1)
+        self.assertEqual(int(np.argmax(brightness)), middle)
+        self.assertEqual(int((brightness > 128).sum()), 1)
+        self.assertAlmostEqual(self.sound_starts(path), middle / 120, delta=0.005)
+        self.assertAlmostEqual(self.sound_starts(result["path"]), middle / 120, delta=0.005)   # within one frame
+
+    def test_refuses_a_frame_rate_or_frame_count_it_cannot_keep_before_any_upscaling(self):
+        def bigger(frame):
+            raise AssertionError("a frame was upscaled")
+
+        fastest, _ = self.flash_and_beep("fastest.mp4", 300, 0.2)
+        error = self.upscale_video(fastest)["error"]["data"]
+        self.assertEqual(error["code"], "input.unsupported")
+        self.assertIn("300 frames a second", error["message"])
+        self.assertIn("video.encode.change-frame-rate", error["fix"])
+        fast, _ = self.flash_and_beep("fast.mp4", 120)
+        for path, limits, words in ((fastest, {"FASTEST": 240}, "faster than the 240"),
+                                    (fast, {"MOST_FRAMES": 100}, "1-second video at 120 frames a second has about")):
+            with self.subTest(os.path.basename(path)), mock.patch.multiple(video, **limits):
+                with self.assertRaises(video.Unsuitable) as caught:
+                    video.upscale(path, 2, bigger, tempfile.mkdtemp(dir=self.tmp))
+                self.assertIn(words, str(caught.exception))
+
+    def test_a_changing_frame_rate_on_a_fine_clock_comes_out_steady_at_its_average_rate(self):
+        # A browser recording can store a frame rate that changes with a clock of 1000 ticks a second: FFmpeg then
+        # reports 1000 frames a second, which is the clock, not the video.
+        path = self.make_video("steady.mp4", "-f", "lavfi", "-i", "testsrc=s=32x24:r=30:d=1", "-c:v", "libx264",
+                               "-pix_fmt", "yuv420p")
+        real = subprocess.run
+
+        def fine_clock(args, **options):
+            done = real(args, **options)
+            if "yuv4mpegpipe" in args:
+                done.stdout = done.stdout.replace(b" F30:1 ", b" F1000:1 ", 1)
+            elif "-hide_banner" in args:
+                done.stderr = done.stderr.replace("30 fps, 30 tbr", "29.97 fps, 1k tbr")
+            return done
+
+        with mock.patch.object(video.subprocess, "run", fine_clock):
+            clip = video.Clip(path)
+        self.assertEqual((clip.rate, clip.fps), ("2997/100", 29.97))
 
     def test_refuses_long_huge_and_unreadable_videos(self):
         long = self.make_video("long.mp4", "-f", "lavfi", "-i", "color=c=gray:s=16x16:r=1:d=301", "-c:v", "libx264",

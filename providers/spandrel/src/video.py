@@ -7,11 +7,13 @@ import re
 import subprocess
 import tempfile
 from contextlib import closing
+from fractions import Fraction
 
 import numpy as np
 
 LONGEST = 300            # seconds
-FASTEST = 60             # frames per second
+FASTEST = 240            # frames per second, kept frame for frame; a faster video is refused
+MOST_FRAMES = LONGEST * 60     # the work of 5 minutes at 60 frames a second
 MAX_SIDE, MAX_PIXELS = 4096, 4096 * 2160      # the result: up to 4K
 UPRIGHT = "scale=ceil(iw*sar/2)*2:ceil(ih/2)*2:flags=bicubic,setsar=1"      # square pixels and even sides
 
@@ -60,10 +62,22 @@ class Clip:
             raise Unreadable("no picture could be read from this file")
         width, height, frames, seconds = (int(n) for n in head.groups())
         self.size = width, height
-        self.rate = f"{frames}/{seconds}" if 0 < frames <= FASTEST * seconds else str(FASTEST)
-        self.fps = min(FASTEST, frames / seconds) if frames and seconds else FASTEST
         info = subprocess.run([ffmpeg(), "-hide_banner", "-i", path], capture_output=True, text=True,
                               encoding="utf-8", errors="replace").stderr
+        # The video's own rate, exactly, so that every frame keeps its time. A rate that changes during the video is
+        # often stored with a fine clock (a browser recording can say 1000 frames a second): then its average rate.
+        nominal = Fraction(frames, seconds) if frames > 0 and seconds > 0 else None
+        found = re.search(r"Video:[^\n]*?, (\d+(?:\.\d+)?)(k?) fps,", info)
+        average = Fraction(found[1]) * (1000 if found[2] else 1) if found else None
+        if nominal and nominal <= FASTEST:
+            rate = nominal
+        elif average and 0 < average <= FASTEST:
+            rate = average.limit_denominator(1001)
+        else:
+            fast = float(nominal or average or 0)
+            raise Unsuitable(f"this video plays at {fast:g} frames a second, faster than the {FASTEST} this utility "
+                             "keeps frame for frame", "lower its frame rate first with video.encode.change-frame-rate")
+        self.rate, self.fps = f"{rate.numerator}/{rate.denominator}", float(rate)
         self.has_audio = "Audio:" in info
         found = re.search(r"Duration: (\d+):(\d\d):(\d\d(?:\.\d+)?)", info)
         self.seconds = int(found[1]) * 3600 + int(found[2]) * 60 + float(found[3]) if found else None
@@ -97,6 +111,11 @@ def upscale(path, scale, bigger, out_dir):
         minutes, seconds = divmod(round(clip.seconds), 60)
         raise Unsuitable(f"this video is {minutes}:{seconds:02d} long, longer than the {LONGEST // 60} minutes "
                          "this utility upscales", "trim it first with video.timeline.trim, or split it into parts")
+    if clip.seconds and clip.seconds * clip.fps > MOST_FRAMES + 1:   # before any frame is upscaled
+        raise Unsuitable(f"this {clip.seconds:g}-second video at {clip.fps:g} frames a second has about "
+                         f"{round(clip.seconds * clip.fps)} frames, more than the {MOST_FRAMES} this utility upscales "
+                         "(5 minutes at 60 frames a second)", "trim it first with video.timeline.trim, "
+                         "or lower its frame rate with video.encode.change-frame-rate")
     size = (width * scale, height * scale)
     if max(size) > MAX_SIDE or size[0] * size[1] > MAX_PIXELS:
         raise Unsuitable(f"{width}x{height} upscaled {scale} times would be {size[0]}x{size[1]}, larger than the "
@@ -108,8 +127,9 @@ def upscale(path, scale, bigger, out_dir):
         with closing(iter(clip)) as pictures:
             for picture in pictures:
                 seen["frames"] += 1
-                if seen["frames"] > LONGEST * clip.fps + 1:
-                    raise Unsuitable(f"this video is longer than {LONGEST // 60} minutes",
+                if seen["frames"] > min(LONGEST * clip.fps, MOST_FRAMES) + 1:   # when the file did not say how long
+                    raise Unsuitable(f"this video is longer than {LONGEST // 60} minutes or has more than "
+                                     f"{MOST_FRAMES} frames",
                                      "trim it first with video.timeline.trim, or split it into parts")
                 result = bigger(picture)
                 if result.shape != (size[1], size[0], 3):
