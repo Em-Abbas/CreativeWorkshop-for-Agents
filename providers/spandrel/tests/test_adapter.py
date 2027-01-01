@@ -262,6 +262,20 @@ class SpandrelTests(unittest.TestCase):
         self.assertEqual(int(((out[..., 0] > 200) & (out[..., 1] < 60)).sum()), 0)   # no magenta left
         self.assertLess(np.abs(out[100:161, 100:161].astype(float) - ramp[100:161, 100:161]).mean(), 6)
 
+    def test_reducing_a_large_mark_keeps_erased_colour_out_of_the_context(self):
+        image = np.zeros((64, 1291, 3), dtype=np.float32)
+        mask = np.zeros(image.shape[:2], dtype=bool)
+        mask[20:44, 303:913] = True
+        image[mask, 0] = 1
+
+        def check_context(pixels, holes):
+            self.assertEqual(pixels.shape[-1], adapter.WORK)
+            self.assertFalse((pixels[:, 0][holes[:, 0] == 0] != 0).any().item())
+            return pixels
+
+        with mock.patch.object(adapter, "_lama", return_value=check_context):
+            adapter._fill(image, mask)
+
     def test_a_large_mark_is_filled_at_a_reduced_size(self):
         ramp = np.linspace(30, 220, 2400)[None, :, None].repeat(1600, axis=0).repeat(3, axis=2).astype(np.uint8)
         scene = Image.fromarray(ramp)

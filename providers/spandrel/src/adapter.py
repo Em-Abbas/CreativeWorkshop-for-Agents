@@ -245,7 +245,7 @@ def _fill(rgb, hole):
         factor = min(1.0, WORK / max(height, width))
         size = (max(round(width * factor), 16), max(round(height * factor), 16))
         if factor < 1:   # a hole touching any shrunk pixel stays marked, so no part of the object is kept as context
-            picture = _resize(picture, size)
+            picture = _resize(picture, size, Image.Resampling.BILINEAR)
             small = _resize(holes[..., None].astype(np.float32), size, Image.Resampling.BILINEAR)[..., 0] > 0
         else:
             small = holes
