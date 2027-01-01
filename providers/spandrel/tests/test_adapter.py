@@ -179,6 +179,21 @@ class SpandrelTests(unittest.TestCase):
         wave = (128 + 90 * np.sin(2 * np.pi * rows / 16)).astype(np.uint8)
         return np.stack([wave, wave // 2 + 60, 255 - wave], axis=2)
 
+    def test_edge_padding_keeps_the_erased_object_out_of_the_context(self):
+        # A width of 129 is padded to 136. The last seven columns copy the last column of the picture.
+        image = np.zeros((128, 129, 3), dtype=np.float32)
+        mask = np.zeros(image.shape[:2], dtype=bool)
+        mask[52:76, -18:] = True
+        image[mask, 0] = 1
+
+        def check_context(pixels, holes):
+            self.assertEqual(pixels.shape[-1], 136)
+            self.assertTrue((pixels[:, 0] == holes[:, 0]).all().item())
+            return pixels
+
+        with mock.patch.object(adapter, "_lama", return_value=check_context):
+            adapter._fill(image, mask)
+
     def test_erases_an_object_and_continues_the_pattern_behind_it(self):
         # A red disk over stripes: the stripes it hid must come back, which no plain fill or blur can do.
         clean = self.stripes()

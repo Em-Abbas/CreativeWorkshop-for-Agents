@@ -254,7 +254,7 @@ def _fill(rgb, hole):
         x = torch.from_numpy(np.ascontiguousarray(picture.transpose(2, 0, 1)))[None]
         m = torch.from_numpy(small.astype(np.float32))[None, None]
         x = torch.nn.functional.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
-        m = torch.nn.functional.pad(m, (0, pad_w, 0, pad_h))
+        m = torch.nn.functional.pad(m, (0, pad_w, 0, pad_h), mode="replicate")
         with torch.inference_mode():
             result = model(x, m)[0, :, :h, :w].clamp_(0, 1).numpy().transpose(1, 2, 0)
         if factor < 1:
