@@ -1,15 +1,18 @@
 """Runs inside the spandrel environment: python -I providers/spandrel/tests/test_adapter.py"""
+import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from unittest import mock
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, TiffImagePlugin
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ADAPTER = os.path.join(HERE, "..", "src", "adapter.py")
@@ -439,6 +442,37 @@ class SpandrelTests(unittest.TestCase):
         picture, _ = self.put_back(flat, lambda rgb, hole: np.where(hole[..., None], 1.0, rgb),
                                    mask_path=self.save("deep-mask.png", Image.fromarray(deep)))
         self.assertTrue(np.array_equal(np.any(np.asarray(picture) != (0, 0, 255), axis=2), deep == 65535))
+
+    def test_deep_colour_is_refused_before_it_loses_precision(self):
+        # Pillow cannot write these directly. Every sample, including unmarked ones, is 0x1234.
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        def png(kind, channels):
+            header = struct.pack(">IIBBBBB", 8, 8, 16, kind, 0, 0, 0)
+            rows = (b"\0" + b"\x12\x34" * channels * 8) * 8
+            return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                    + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+        directory = TiffImagePlugin.ImageFileDirectory_v2()
+        directory.update({256: 8, 257: 8, 258: (16, 16, 16), 259: 1, 262: 2,
+                          273: (0,), 277: 3, 278: 8, 279: (384,), 284: 1})
+        tiff = io.BytesIO()
+        directory.save(tiff)
+        tiff.write(b"\x34\x12" * 192)
+        for name, data in [("rgb.png", png(2, 3)), ("rgba.png", png(6, 4)), ("gray-alpha.png", png(4, 2)),
+                           ("rgb.tiff", tiff.getvalue())]:
+            with self.subTest(name=name):
+                path = os.path.join(self.tmp, name)
+                with open(path, "wb") as f:
+                    f.write(data)
+                out = tempfile.mkdtemp(dir=self.tmp)
+                with mock.patch.object(adapter, "_fill") as fill, self.assertRaises(adapter.Refusal) as err:
+                    adapter.remove_object({"inputs": {"image": {"path": path}}, "output_dir": out})
+                self.assertIn("precision", str(err.exception))
+                self.assertIn("8-bit", err.exception.fix)
+                fill.assert_not_called()
+                self.assertEqual(os.listdir(out), [])
 
     def test_refuses_a_picture_it_cannot_give_back_unchanged(self):
         bits = self.save("bits-key.png", Image.fromarray(np.zeros((32, 40), dtype=bool)), transparency=0)

@@ -383,7 +383,7 @@ def _save(picture, kind, icc, exif, folder):
         if os.path.exists(path):
             os.remove(path)
     raise Refusal(f"a {picture.mode} picture cannot be saved so that every pixel outside the mark reads back unchanged",
-                  "convert it to an 8- or 16-bit RGB or gray picture first")
+                  "convert it to 8-bit RGB or a single-channel 8- or 16-bit gray picture first")
 
 
 def _several_frames(image):
@@ -488,9 +488,17 @@ def remove_object(params):
         if frames > 1:
             raise Refusal(f"this is an animation with {frames} frames, and only a still picture can be edited here",
                           "take the frames out with image.animated.extract-frames and erase from those")
+        # Pillow decodes multi-channel 16-bit PNG and TIFF to 8 bits. Once loaded,
+        # a read-back check cannot see the lost low bytes outside the mark.
+        if len(image.getbands()) > 1 and (
+            (image.format == "PNG" and any(tile.args in ("RGB;16B", "RGBA;16B", "LA;16B") for tile in image.tile))
+            or (image.format == "TIFF" and any(bits > 8 for bits in image.tag_v2.get(258, ())))
+        ):
+            raise Refusal("this picture would lose precision outside the mark",
+                          "export a copy as 8-bit RGB or RGBA, or use a single-channel 16-bit gray picture")
         if image.mode not in KEPT or (image.mode == "1" and "transparency" in image.info):
             raise Refusal(f"a {image.mode} picture cannot be given back with every pixel outside the mark unchanged",
-                          "convert it to an 8- or 16-bit RGB or gray picture first")
+                          "convert it to 8-bit RGB or a single-channel 8- or 16-bit gray picture first")
         width, height = image.size
         if max(width, height) > MAX_SIDE or width * height > MAX_PIXELS:
             raise Refusal(f"{width}x{height} is larger than the {MAX_SIDE} pixels a side and "
